@@ -74,7 +74,7 @@ Ratchet 是土豆姐（poteto）开源的 [pstack](https://github.com/cursor/plu
 | 拦计费、合并、push main、密钥、红线文件 | 闸 hook `scripts/ratchet/hooks/pawl.py` + 权限 deny | 本仓库 |
 | macOS WebView 驱动不了时的取证 | 浏览器验证模式（上一节） | 本仓库 |
 
-两者冲突时本仓库的红线优先。Ratchet 的 Babysit 操作手册本来就是「做到可合并就停」，和这里一致；别的操作手册里出现「合并」「land the stack」时，一律按这里办：agent 不合并，James 合并。Cursor 专有的功能（Automations、Bugbot、cloud agent）按 harness 对照说明跳过；`control-ui`、`control-cli`、`/deslop` 按 `ratchet.md` 的「Skills that steps name and Ratchet does not ship」一节办，本仓库的替代就是 `verify-tvmao`。
+Ratchet 的流程和本仓库的红线冲突时，红线优先。Ratchet 的 Babysit 操作手册本来就是「做到可合并就停」，和这里一致；别的操作手册里出现「合并」「land the stack」时，一律按这里办：agent 不合并，James 合并。Cursor 专有的功能（Automations、Bugbot、cloud agent）按 harness 对照说明跳过；`control-ui`、`control-cli`、`/deslop` 按 `ratchet.md` 的「Skills that steps name and Ratchet does not ship」一节办，本仓库的替代就是 `verify-tvmao`。
 
 - 协调者就是在 Orca 终端里正常开的一个会话，不要用 `RATCHET_ROLE=coordinator` 启动。实测：带着这个变量时，闸把 `python3 …/orca_dispatch.py` 的 `run`/`status`/`collect`/`cleanup` 全当成「主轴直接执行代码」拦下（`pawl.py:613`、`:637-641`），连改 `CLAUDE.md`、`AGENTS.md` 都拦（`pawl.py:709-725`），协调者什么也派不出去。不带这个变量时闸不认协调者身份，所以「协调者不写代码」在本仓库只是文字规则。
 - 写代码的 worker 默认派给 Codex 或 pi（`run --agent codex` / `--agent pi`），Claude 这边做只读评审（`run --agent claude --read-only`）。原因：`orca_dispatch.py` 给每个 worker 的固定说明让它用 `"$RATCHET_GH"`，而闸拦下任何命令名是变量的调用（`pawl.py:264-265`）。真要派 Claude worker，任务书里必须写明两条绕法——把 `"$RATCHET_GH"` 写成 `gh`（身份包装把同一个 gh shim 放在 `PATH` 最前，两者是同一个程序），PR 正文用 `--body-file`，不要写 `--body "$(cat …)"`（`pawl.py:267-268`，身份包装也拒绝从标准输入读正文）。等 James 改闸之后这两条才能省。
