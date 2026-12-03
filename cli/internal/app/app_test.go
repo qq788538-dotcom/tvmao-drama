@@ -38,7 +38,12 @@ type harness struct {
 	server  *httptest.Server
 	// endpointDir 存放 cli-endpoint.json；run 时按 server 端口与 h.version 写入。
 	endpointDir string
-	version     string
+	// endpointDirUnset 为 true 时不把 endpointDir 传进 Dependencies（模拟没设 MIAOJU_ENDPOINT_DIR），
+	// 地址文件照旧写进 endpointDir。
+	endpointDirUnset bool
+	// endpointDirRequired 对应 Dependencies.EndpointDirRequired（模拟跑在开发 worker 里）。
+	endpointDirRequired bool
+	version             string
 	// ctx 非空时作为根命令的 context（模拟 main 里 Ctrl+C 取消）。
 	ctx context.Context
 }
@@ -94,13 +99,18 @@ func (h *harness) run(args ...string) int {
 	if !h.noEndpoint {
 		h.writeEndpoint()
 	}
+	endpointDir := h.endpointDir
+	if h.endpointDirUnset {
+		endpointDir = ""
+	}
 	root := NewRootCommand(Dependencies{
-		Stdin:       h.stdinOrEmpty(),
-		Stdout:      &h.stdout,
-		Stderr:      &h.stderr,
-		Version:     h.version,
-		WorkDir:     h.workDir,
-		EndpointDir: h.endpointDir,
+		Stdin:               h.stdinOrEmpty(),
+		Stdout:              &h.stdout,
+		Stderr:              &h.stderr,
+		Version:             h.version,
+		WorkDir:             h.workDir,
+		EndpointDir:         endpointDir,
+		EndpointDirRequired: h.endpointDirRequired,
 	})
 	if h.ctx != nil {
 		root.SetContext(h.ctx)
@@ -298,6 +308,75 @@ func TestVersionWorksWithoutApp(t *testing.T) {
 	h.noEndpoint = true
 	if code := h.run("version"); code != 0 {
 		t.Fatalf("version 不应依赖应用是否打开，code=%d", code)
+	}
+}
+
+// ---- 地址文件目录 ----
+
+// fakeHome 把默认数据目录指到临时目录：测试绝不碰开发者本机正在用的喵剧。
+func fakeHome(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+}
+
+// 开发 worker 没给地址文件目录：拒绝执行，而不是回落到开发者正在用的喵剧。
+func TestEndpointDirRequiredWithoutDirExits2(t *testing.T) {
+	h := newHarness(t, http.NotFound)
+	fakeHome(t)
+	h.noEndpoint = true
+	h.endpointDirUnset = true
+	h.endpointDirRequired = true
+
+	code := h.run("project", "list")
+	if code != exitcode.Usage {
+		t.Fatalf("code = %d, want %d；stderr=%q", code, exitcode.Usage, h.stderr.String())
+	}
+	// 错误信息必须给出该设的变量名，否则 worker 只知道被拒、不知道怎么办。
+	if !strings.Contains(h.stderr.String(), "MIAOJU_ENDPOINT_DIR") {
+		t.Fatalf("stderr 应含 MIAOJU_ENDPOINT_DIR: %q", h.stderr.String())
+	}
+}
+
+// 给了目录就照目录读：是不是开发 worker 都一样。
+func TestEndpointDirRequiredWithDirLoadsFromIt(t *testing.T) {
+	h := newHarness(t, jsonHandler(`{"data":[{"id":1,"name":"画布A"}]}`))
+	fakeHome(t)
+	h.endpointDirRequired = true
+
+	if code := h.run("project", "list"); code != exitcode.OK {
+		t.Fatalf("code = %d stderr=%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "画布A") {
+		t.Fatalf("stdout = %q", h.stdout.String())
+	}
+}
+
+// 不是开发 worker、也没给目录：行为与加这道守卫之前一致——照旧读默认数据目录。
+func TestWithoutEndpointDirFallsBackToDefaultDir(t *testing.T) {
+	h := newHarness(t, jsonHandler(`{"data":[{"id":1,"name":"画布A"}]}`))
+	fakeHome(t)
+	h.endpointDirUnset = true
+
+	dir, err := endpoint.DefaultDir()
+	if err != nil {
+		// Linux（CI 就是 Linux）没有默认数据目录：回落照旧发生，报的是平台不支持，不是本守卫的拒绝。
+		code := h.run("project", "list")
+		if code == exitcode.Usage || strings.Contains(h.stderr.String(), "MIAOJU_ENDPOINT_DIR") {
+			t.Fatalf("非 worker 不该被拒绝：code=%d stderr=%q", code, h.stderr.String())
+		}
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.endpointDir = dir // 地址文件写进默认数据目录（fakeHome 已把它指到临时目录）
+	if code := h.run("project", "list"); code != exitcode.OK {
+		t.Fatalf("code = %d stderr=%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "画布A") {
+		t.Fatalf("stdout = %q", h.stdout.String())
 	}
 }
 

@@ -33,6 +33,9 @@ type Dependencies struct {
 	WorkDir string
 	// EndpointDir 是 cli-endpoint.json 所在目录；空时用 endpoint.DefaultDir()。测试注入临时目录。
 	EndpointDir string
+	// EndpointDirRequired 为 true 时不许回落到 endpoint.DefaultDir()：
+	// 没给 EndpointDir 就拒绝执行，而不是连上开发者正在用的那个喵剧。由 main 按环境判定。
+	EndpointDirRequired bool
 }
 
 // UsageError 表示参数/本地配置问题，映射退出码 2 并打印精简 usage。
@@ -86,6 +89,10 @@ func (s *runtimeState) client() *client.Client {
 func (s *runtimeState) resolveEndpoint() (endpoint.Info, error) {
 	dir := s.deps.EndpointDir
 	if dir == "" {
+		if s.deps.EndpointDirRequired {
+			// 在读默认数据目录之前拒绝：一旦读了就连上了开发者正在用的喵剧。
+			return endpoint.Info{}, usagef("当前是开发 worker，不允许回落到你正在用的喵剧：请设置 MIAOJU_ENDPOINT_DIR=<临时 sidecar 的 endpointDir> 后重试")
+		}
 		d, err := endpoint.DefaultDir()
 		if err != nil {
 			return endpoint.Info{}, err

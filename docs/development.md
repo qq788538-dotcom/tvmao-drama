@@ -91,6 +91,10 @@ cd server
 go run ./cmd/sidecar --help
 ```
 
+### CLI 连的是哪个喵剧
+
+`miaoju` 默认从应用数据目录的 `cli-endpoint.json` 找 sidecar，也就是**你正在用的那个喵剧**；要连 `scripts/ratchet/browser-mode.mjs` 起的临时 sidecar，把 `MIAOJU_ENDPOINT_DIR` 指到它打印的 `endpointDir`。环境里有 `RATCHET_AGENT_ROLE`（仓库的 agent harness 给开发 worker 注入的角色标记）时，CLI 不再回落到应用数据目录：没设 `MIAOJU_ENDPOINT_DIR` 就直接报错退出（退出码 2），免得 worker 改到你真实项目的数据或花掉真钱。设了目录就照目录连，和平时一样。
+
 ## 测试
 
 ```sh
