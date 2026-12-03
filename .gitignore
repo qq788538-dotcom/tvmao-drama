@@ -29,8 +29,9 @@ src-tauri/resources/cli-skill/
 seed/seedance_characters.jsonl
 server/internal/aicharacters/seeddata/*.jsonl
 server/internal/aicharacters/images/*.webp
-# 棘轮 Ratchet 运行状态与证据（不入库）
+# 棘轮 Ratchet 运行状态、证据与本机启动器配置（不入库）
 .ratchet/state/
 .ratchet/evidence/
+.ratchet/local/
 .claude/worktrees/
 .claude/settings.local.json
