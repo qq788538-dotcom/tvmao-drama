@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-给在本仓库工作的 agent 会话（棘轮 Ratchet 的协调者、worker、评审）看的项目规则。Claude Code 读本文件；Codex 只读 [AGENTS.md](AGENTS.md)，pi 两份都读。AGENTS.md 指回这里，规则是同一套。人类贡献者的约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，开发环境见 [docs/development.md](docs/development.md)。
+给在本仓库工作的 agent 会话（棘轮 Ratchet 的协调者、worker、评审）看的项目规则。Claude Code 读本文件；Codex 读 [AGENTS.md](AGENTS.md)，pi 按它自己的优先级读其中一份或两份。AGENTS.md 指回这里，规则是同一套。人类贡献者的约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，开发环境见 [docs/development.md](docs/development.md)。
 
 ## 基本约定
 
@@ -50,7 +50,7 @@ node scripts/ratchet/browser-smoke.mjs --task T-0001   # 另开终端：打开�
 
 ## 棘轮 Ratchet：按插件装，每家 agent 各自入口
 
-Ratchet 是土豆姐（poteto）开源的 [pstack](https://github.com/cursor/plugins/tree/main/pstack)（MIT）的下游分支，补上 pstack 没有、而 James 的红线需要的那一层。它和 pstack 一样装成插件 `ratchet@ratchet-stack`，按用户装，不按项目装；仓库是 `qq788538-dotcom/ratchet-stack`（私有），装法、更新、三个 GitHub App 和分支规则都写在它的 `docs/install.md` 里。
+Ratchet 是土豆姐（poteto）开源的 [pstack](https://github.com/cursor/plugins/tree/main/pstack)（MIT）的下游分支，补上 pstack 没有、而 James 的红线需要的那一层。它和 pstack 一样装成插件 `ratchet@ratchet-stack`，按用户装，不按项目装。它的仓库是私有的，装法、更新、三个 GitHub App 和分支规则都写在那个仓库的 `docs/install.md` 里。
 
 每个会话先读自己 harness 的对照说明（插件里的 `ratchet/docs/harness/claude-code.md`、`codex.md`、`pi.md`），再读 `ratchet/docs/harness/ratchet.md`（Ratchet 在 pstack 原文之外自己加的规矩）。进入方式：
 
@@ -77,7 +77,8 @@ Ratchet 是土豆姐（poteto）开源的 [pstack](https://github.com/cursor/plu
 Ratchet 的流程和本仓库的红线冲突时，红线优先。Ratchet 的 Babysit 操作手册本来就是「做到可合并就停」，和这里一致；别的操作手册里出现「合并」「land the stack」时，一律按这里办：agent 不合并，James 合并。Cursor 专有的功能（Automations、Bugbot、cloud agent）按 harness 对照说明跳过；`control-ui`、`control-cli`、`/deslop` 按 `ratchet.md` 的「Skills that steps name and Ratchet does not ship」一节办，本仓库的替代就是 `verify-tvmao`。
 
 - 协调者就是在 Orca 终端里正常开的一个会话，不要用 `RATCHET_ROLE=coordinator` 启动。实测：带着这个变量时，闸把 `python3 …/orca_dispatch.py` 的 `run`/`status`/`collect`/`cleanup` 全当成「主轴直接执行代码」拦下（`pawl.py:613`、`:637-641`），连改 `CLAUDE.md`、`AGENTS.md` 都拦（`pawl.py:709-725`），协调者什么也派不出去。不带这个变量时闸不认协调者身份，所以「协调者不写代码」在本仓库只是文字规则。
-- 写代码的 worker 默认派给 Codex 或 pi（`run --agent codex` / `--agent pi`），Claude 这边做只读评审（`run --agent claude --read-only`）。原因：`orca_dispatch.py` 给每个 worker 的固定说明让它用 `"$RATCHET_GH"`，而闸拦下任何命令名是变量的调用（`pawl.py:264-265`）。真要派 Claude worker，任务书里必须写明两条绕法——把 `"$RATCHET_GH"` 写成 `gh`（身份包装把同一个 gh shim 放在 `PATH` 最前，两者是同一个程序），PR 正文用 `--body-file`，不要写 `--body "$(cat …)"`（`pawl.py:267-268`，身份包装也拒绝从标准输入读正文）。等 James 改闸之后这两条才能省。
+- 写代码的 worker 派给 Codex 或 pi（`run --agent codex` / `--agent pi`），Claude 这边做只读评审（`run --agent claude --read-only`）。原因：`orca_dispatch.py` 给每个 worker 的固定说明让它用 `"$RATCHET_GH"` 调 GitHub，而闸拦下任何命令名是变量的调用（`pawl.py:264-265`），Claude worker 照说明做会被拦。要让 Claude 也写代码，得 James 先改闸。
+- 在 Claude Code 会话里调 `gh`，正文用 `--body-file`，不要写 `--body "$(cat …)"`：闸拦下参数里带 `$` 的 `gh` 和 `git`（`pawl.py:267-268`）。
 - 每个 PR 要有一个不是作者、而且模型家族不同的评审（Orchestrate 第 6 步）。评审只能在当前 head 上带命令和输出才算阻断。
 - 多 PR 的计划用 poteto-mode 的 multi-phase-plan 操作手册的骨架（Ratchet 不带 `check-plan.mjs`，按手册第 4 步的勾选框自己核）。一份任务书只对一个仓库的一个 PR。
 - `miaoju run <节点ID>`、`miaoju node run`，以及直接向 sidecar 生成接口（`/api/v1/canvas-tasks` 等）发写请求，都是一提交就计费且不可取消，任何会话都不许跑。只读的 `miaoju run get`、`miaoju run wait` 可以用。`miaoju compliance verify <节点ID>…` 也不许跑：它把素材提交到上游做合规校验，占上游配额（`cli/internal/app/compliance.go`）。闸没拦它，只靠这条文字。

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库的项目规则在 [CLAUDE.md](CLAUDE.md)，**整份适用于你**：提交约定、本地检查表、验证办法、三套 skill 的边界、棘轮 Ratchet 的流程、规则强制表。Codex 不读 `CLAUDE.md`，pi 两份都读，所以先把 `CLAUDE.md` 读完再动手。
+本仓库的项目规则在 [CLAUDE.md](CLAUDE.md)，**整份适用于你**：提交约定、本地检查表、验证办法、三套 skill 的边界、棘轮 Ratchet 的流程、规则强制表。你的 harness 不一定会自动读 `CLAUDE.md`（Codex 就不读），所以先把它读完再动手。
 
 下面只重复不能漏的硬规则。
 
