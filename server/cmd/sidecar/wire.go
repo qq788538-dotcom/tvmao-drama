@@ -49,7 +49,11 @@ type app struct {
 // 画布变更广播（canvas_changed）依赖 Agent Hub，Hub 在 run() 里 wireAgent 之后才存在：
 // 这里构造的 handler 与生成回写都先不带 Notifier，由 run() 用 SetChangeNotifier 补注入。
 // 生成后台循环不在这里启动，由 run() 在 HTTP 就绪前用可取消的 ctx 调 a.gen.Gen.StartBackground。
-func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dataDir, version string) (*app, error) {
+//
+// env 是上游模式需要的云端账号，不传等于没接云端（所有上游都是自填）。
+func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dataDir, version string, envs ...upstreamEnv) (*app, error) {
+	env := firstEnv(envs)
+	catalog := env.catalog(conn)
 	signer := apphttp.NewMediaSigner(storage)
 	// 对象存储（用户自配 TOS/OSS）：本机视频/音频经它交给上游。
 	publisher := objectstore.NewPublisher(settings.NewSQLiteRepository(conn), storage, nil)
@@ -68,6 +72,8 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 		Assets:    assetsRepo,
 		Reclaimer: libraryReclaimer{orphans: orphans},
 		Signer:    signer,
+		Env:       env,
+		Catalog:   catalog,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("装配生成链路: %w", err)
@@ -99,7 +105,7 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 	genW.Gen.SetMediaPublisher(publisher)
 
 	// ── 用户端接口 ──
-	settingsRepo := settings.NewSQLiteRepository(conn)
+	settingsRepo := env.settings(conn)
 	modelsRepo := models.NewSQLiteRepository(conn)
 	aiCharactersRepo := aicharacters.NewSQLiteRepository(conn)
 	charImages := aicharacters.NewImageCache(aiCharactersRepo, aicharacters.EmbeddedImages(), charImageStore{storage})
@@ -127,7 +133,8 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 			WithSeedance(librarySeedanceSvc, storage),
 		cliapi.NewSQLiteIdempotency(conn),
 	)
-	deps.CLIModel = apphttp.NewCLIModelHandler(modelsRepo)
+	// miaoju 列模型走同一个目录，看到的和网页一致：自填是本地模型，云端是云端的列表。
+	deps.CLIModel = apphttp.NewCLIModelHandler(catalog)
 	deps.CLIAsset = apphttp.NewCLIAssetHandler(assetHandler, assetsRepo, signer)
 
 	// 后处理（去字幕/转高清/转白模）直接入生成管线。

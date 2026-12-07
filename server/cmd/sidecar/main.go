@@ -146,20 +146,24 @@ func run() error {
 		return err
 	}
 
+	// 云端账号：回调地址要用监听端口，所以在端口确定后创建；上游模式和模型目录经它拿云端身份。
+	// 未设 MIAOJU_CLOUD_ORIGIN 时账号接口报「未配置云端」，上游模式恒为自填。
+	acct := account.Wire(conn, port)
+	env := upstreamEnv{acct: acct}
+
 	a, err := wire(conn, storage, localauth.Config{
 		Token:          token,
 		CLIToken:       cliToken,
 		MediaToken:     mediaToken,
 		AllowedOrigins: splitOrigins(*origins),
 		AllowedHosts:   localHosts(port),
-	}, *dataDir, version)
+	}, *dataDir, version, env)
 	if err != nil {
 		ln.Close()
 		return err
 	}
 
-	// 云端账号：回调地址要用监听端口，所以在 wire 之外、端口确定后接入。未设 MIAOJU_CLOUD_ORIGIN 时账号接口报「未配置云端」。
-	a.deps.Account = apphttp.NewAccountHandler(account.Wire(conn, port), a.deps.Auth.AllowedHosts)
+	a.deps.Account = apphttp.NewAccountHandler(acct, a.deps.Auth.AllowedHosts)
 
 	// ctx 是整个进程的关闭信号（stdin SHUTDOWN/EOF、系统信号都会 cancel 它）。
 	ctx, cancel := context.WithCancel(context.Background())
@@ -175,6 +179,7 @@ func run() error {
 		Assets:    a.assets,
 		Gen:       a.gen.Gen,
 		Publisher: a.publisher,
+		Env:       env,
 	})
 	if err != nil {
 		ln.Close()
@@ -183,7 +188,7 @@ func run() error {
 	a.deps.Agent, a.deps.Skills, a.deps.AdminAgent = agentW.Agent, agentW.Skills, agentW.AdminAgent
 
 	// 脚本节点：找不到内置 Python 时只记警告（任务执行时报错），不阻断启动。
-	canvasScript, scriptWorkers, err := wireCanvasScript(ctx, conn, *dataDir, *pythonHome)
+	canvasScript, scriptWorkers, err := wireCanvasScript(ctx, conn, *dataDir, *pythonHome, env)
 	if err != nil {
 		// Agent 的周期刷新已在跑：取消 ctx 并等它退出，再让 defer 关库。
 		cancel()

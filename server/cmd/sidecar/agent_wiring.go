@@ -30,6 +30,8 @@ type agentWiringDeps struct {
 	Keys    agent.MediaKeyExtractor      // assets.Storage（ExtractKey）；接了 Signer/Objects 就必须接它
 	// Publisher 把本机视频/音频发布到用户自配的对象存储；nil 时本机视频/音频仍报错。
 	Publisher agent.MediaPublisher
+	// Env 是上游模式需要的云端账号，零值等于没接云端。
+	Env upstreamEnv
 }
 
 type agentWiring struct {
@@ -58,7 +60,7 @@ func wireAgent(ctx context.Context, d agentWiringDeps) (*agentWiring, error) {
 			res.Categories, res.Skills, res.Tools, res.SkippedTools, res.Backbones)
 	}
 
-	settingsRepo := settings.NewSQLiteRepository(d.DB)
+	settingsRepo := d.Env.settings(d.DB)
 	modelsRepo := models.NewSQLiteRepository(d.DB)
 	projectsRepo := projects.NewSQLiteRepository(d.DB)
 
@@ -91,7 +93,7 @@ func wireAgent(ctx context.Context, d agentWiringDeps) (*agentWiring, error) {
 	deps := agent.PlannerDeps{
 		Backbones:   backbones,
 		Settings:    settingsRepo,
-		UpstreamKey: agentKeyResolver{settings: settingsRepo},
+		UpstreamKey: agentKeyResolver{settings: settingsRepo.SQLiteRepository},
 		Models:      modelsRepo,
 		Billing:     agent.NoopBilling{},
 		Media:       resolver,
