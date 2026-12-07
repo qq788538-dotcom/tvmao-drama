@@ -2,6 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { request as httpRequest } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -427,4 +428,126 @@ test('命令行：打印监听地址和日志路径，只监听 127.0.0.1', asyn
 test('参数解析拒绝未知参数', () => {
   assert.throws(() => parseArgs(['--nope', '1']));
   assert.equal(parseArgs(['--polls', '3']).polls, 3);
+});
+
+// ---- 缺陷复现（按旧契约字段名写，修复提交里随契约一起改名）----
+
+async function issueCode(redirect = 'http://127.0.0.1:53124/callback', verifier = 'v'.repeat(48), state = 'st_x') {
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const q = `?redirect_uri=${encodeURIComponent(redirect)}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`;
+  const res = await call('GET', `/auth/login${q}`);
+  assert.equal(res.status, 302);
+  return { code: new URL(res.headers.get('location')).searchParams.get('code'), redirect, verifier, state };
+}
+const exch = (c, over = {}) => call('POST', '/auth/exchange', { body: { code: c.code, state: c.state, redirectUri: c.redirect, codeVerifier: c.verifier, ...over } });
+
+test('缺陷1：授权码只认登录页签发的，一次有效', async () => {
+  const c = await issueCode();
+  assert.equal((await exch(c)).status, 200);
+  const again = await exch(c);
+  assert.equal(again.status, 400);
+  assert.equal((await again.json()).error.code, 'CODE_INVALID');
+
+  const burned = await issueCode();
+  assert.equal((await exch(burned, { codeVerifier: 'wrong' })).status, 400);
+  const afterBurn = await exch(burned);
+  assert.equal(afterBurn.status, 400, '错误 verifier 烧掉码后，正确 verifier 也不能再换');
+  assert.equal((await afterBurn.json()).error.code, 'CODE_INVALID');
+
+  const unknown = await call('POST', '/auth/exchange', { body: ex('auth.exchange.request') });
+  assert.equal(unknown.status, 400, '没签发过的码一律 CODE_INVALID');
+  assert.equal((await unknown.json()).error.code, 'CODE_INVALID');
+});
+
+test('缺陷2：令牌过了 expiresAt 返回 TOKEN_EXPIRED', async () => {
+  const short = await startFakeCloud({ tokenTtlMs: 0 });
+  try {
+    const challenge = createHash('sha256').update('v').digest('base64url');
+    const loginRes = await fetch(`${short.origin}${API}/auth/login?redirect_uri=${encodeURIComponent('http://127.0.0.1:1/cb')}&state=s&code_challenge=${challenge}&code_challenge_method=S256`, { redirect: 'manual' });
+    const code = new URL(loginRes.headers.get('location')).searchParams.get('code');
+    const ex1 = await fetch(`${short.origin}${API}/auth/exchange`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, state: 's', redirectUri: 'http://127.0.0.1:1/cb', codeVerifier: 'v' }),
+    });
+    const tok = (await ex1.json()).token;
+    const me = await fetch(`${short.origin}${API}/me`, { headers: { authorization: `Bearer ${tok}` } });
+    assert.equal(me.status, 401);
+    assert.equal((await me.json()).error.code, 'TOKEN_EXPIRED');
+  } finally {
+    await short.close();
+  }
+});
+
+test('缺陷3：幂等指纹与键顺序无关；同键换模型一律 409 冲突', async () => {
+  const token = await login();
+  const a = await submit(token, { modelId: 'fake-image', params: { prompt: 'cat', ratio: '1:1' }, idempotencyKey: 'order-1' });
+  const ga = await a.json();
+  const b = await submit(token, { idempotencyKey: 'order-1', params: { ratio: '1:1', prompt: 'cat' }, modelId: 'fake-image' });
+  assert.equal(b.status, 200, '字段顺序不同的同一请求是重放');
+  assert.equal((await b.json()).id, ga.id);
+  const nested1 = await submit(token, { modelId: 'fake-image', params: { a: { x: 1, y: 2 }, b: [1, { p: 1, q: 2 }] }, idempotencyKey: 'order-2' });
+  const nested2 = await submit(token, { modelId: 'fake-image', params: { b: [1, { q: 2, p: 1 }], a: { y: 2, x: 1 } }, idempotencyKey: 'order-2' });
+  assert.equal(nested2.status, 200);
+  assert.equal((await nested2.json()).id, (await nested1.json()).id);
+  for (const modelId of ['fake-video', 'fake-chat', 'nope-model']) {
+    const r = await submit(token, { modelId, params: { prompt: 'cat', ratio: '1:1' }, idempotencyKey: 'order-1' });
+    assert.equal(r.status, 409, `同键换成 ${modelId} 应冲突`);
+    assert.equal((await r.json()).error.code, 'IDEMPOTENCY_CONFLICT');
+  }
+});
+
+test('缺陷4：回跳地址校验', async () => {
+  const q = (u) => `?redirect_uri=${encodeURIComponent(u)}&state=s&code_challenge=abc&code_challenge_method=S256`;
+  const ok = ['http://127.0.0.1:80/cb', 'http://127.0.0.1:53124/cb', 'http://localhost:8080/cb', 'http://[::1]:9000/cb'];
+  const bad = [
+    'http://evil.com@127.0.0.1:1/cb', 'http://127.0.0.1.evil.com:1/cb', 'http://127.0.0.1@evil.com/cb', 'http://localhost.evil.com:1/cb',
+    'https://127.0.0.1:1/cb', 'javascript:alert(1)', 'http://127.0.0.1:80@evil.com/cb', 'http://user:pw@127.0.0.1:1/cb', 'http://evil.com/cb',
+  ];
+  for (const u of ok) assert.equal((await call('GET', `/auth/login${q(u)}`)).status, 302, `${u} 应放行`);
+  for (const u of bad) assert.equal((await call('GET', `/auth/login${q(u)}`)).status, 400, `${u} 应拒绝`);
+});
+
+test('缺陷5：远超上限的上传得到 413 FILE_TOO_LARGE 而不是断连', async () => {
+  const token = await login();
+  // fetch 会吞掉早到的响应，这里用 node:http 逐块写，和 Go 客户端的流式上传一样
+  for (let round = 0; round < 3; round++) {
+    const result = await new Promise((resolve) => {
+      const boundary = 'xxBOUNDARYxx';
+      const req = httpRequest(`${base}/uploads`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      }, (res) => {
+        let text = '';
+        res.on('data', (d) => { text += d; });
+        res.on('end', () => { out.status = res.statusCode; out.text = text; });
+      });
+      const out = {};
+      req.on('error', (err) => { out.err = err.code ?? String(err); });
+      req.on('close', () => resolve(out));
+      req.write(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="huge.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+      const chunk = Buffer.alloc(1 << 20);
+      let sent = 0;
+      const pump = () => {
+        while (sent < 60) {
+          sent += 1;
+          if (!req.write(chunk)) return void req.once('drain', pump);
+        }
+        req.end(`\r\n--${boundary}--\r\n`);
+      };
+      pump();
+    });
+    assert.equal(result.err, undefined, `上传不应被断连：${result.err}`);
+    assert.equal(result.status, 413);
+    assert.equal(JSON.parse(result.text).error.code, 'FILE_TOO_LARGE');
+  }
+});
+
+test('缺陷6：请求日志不含上传文件的免鉴权下载路径', async () => {
+  const token = await login();
+  const up = await (await call('POST', '/uploads', { token, raw: multipart('a.png', Buffer.from('x')) })).json();
+  const id = new URL(up.url).pathname.split('/').at(-1);
+  assert.equal((await fetch(up.url)).status, 200);
+  const log = readFileSync(cloud.logPath, 'utf8');
+  assert.ok(!log.includes(id), `日志里不应出现上传路径 ${id}`);
+  assert.ok(log.includes('/tmp/up_<redacted>'));
 });
