@@ -4,13 +4,15 @@
 //
 // 用法：
 //   node scripts/ratchet/fake-cloud.mjs [--port 0] [--log <文件>] [--polls 1] [--max-upload-bytes 20971520] [--credits 1000]
+//                                       [--token-ttl-ms 86400000] [--fault <名字>]
 // 启动后打印两行：
 //   fake cloud listening on http://127.0.0.1:<端口>
 //   request log: <路径>
 // 把 MIAOJU_CLOUD_ORIGIN 设成第一行的地址即可。Ctrl-C 或 SIGTERM 退出。
 //
-// 故障注入：任何请求加 ?fault=insufficient_credits|upstream_error|token_expired|stuck，语义见契约文档末节。
-// 请求日志只记时间、方法、路径、状态码、耗时、故障名，不记令牌、请求头、请求体和查询串。
+// 故障注入有两种：请求加 ?fault=<名字>（只对这一个请求），或启动参数 --fault <名字>（对之后所有受影响的请求）。
+// 名字见 FAULTS，语义见契约文档末节。
+// 请求日志只记时间、方法、路径、状态码、耗时、故障名，不记令牌、请求头、请求体和查询串；上传文件的下载路径是凭据，记成 /tmp/up_<redacted>。
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -20,7 +22,8 @@ import { fileURLToPath } from 'node:url';
 
 const API = '/api/v1/desktop';
 const DAY_MS = 24 * 3600 * 1000;
-const FAULTS = new Set(['insufficient_credits', 'upstream_error', 'token_expired', 'stuck']);
+const DRAIN_CAP = 512 * 1024 * 1024; // 超限上传最多读完丢弃这么多，再不行就断开
+const FAULTS = new Set(['insufficient_balance', 'upstream_error', 'token_expired', 'stuck', 'idempotency_in_progress', 'stream_abort']);
 
 const MODELS = [
   {
@@ -52,14 +55,19 @@ const MODELS = [
 const ERRORS = {
   TOKEN_INVALID: [401, false, '令牌无效'],
   TOKEN_EXPIRED: [401, false, '令牌已过期，请重新登录'],
-  INSUFFICIENT_CREDITS: [402, false, '积分不足'],
+  TOKEN_REVOKED: [401, false, '令牌已被撤销，请重新登录'],
+  AUDIENCE_DENIED: [403, false, '令牌受众不是 desktop'],
+  INSUFFICIENT_BALANCE: [400, false, '可用余额不足'],
   MODEL_NOT_FOUND: [404, false, '模型不存在'],
   GENERATION_NOT_FOUND: [404, false, '任务不存在'],
-  UPSTREAM_FAILED: [502, true, '上游模型服务出错'],
-  FILE_TOO_LARGE: [413, false, '文件超过上限'],
   INVALID_REQUEST: [400, false, '请求参数有误'],
   CODE_INVALID: [400, false, '授权码无效'],
-  IDEMPOTENCY_CONFLICT: [409, false, '同一个幂等键带了不同的模型或参数'],
+  FILE_TOO_LARGE: [413, false, '文件超过上限'],
+  IDEMPOTENCY_KEY_REUSED: [409, false, '同一个幂等键带了不同的请求内容'],
+  IDEMPOTENCY_IN_PROGRESS: [409, true, '同一个幂等键的请求还在处理'],
+  RATE_LIMITED: [429, true, '请求太频繁'],
+  UPSTREAM_FAILED: [502, true, '上游模型服务出错'],
+  UPSTREAM_UNAVAILABLE: [503, true, '上游暂时不可用'],
 };
 
 class ApiError extends Error {
@@ -163,16 +171,25 @@ const FIXTURES = {
 
 // ---- 请求读取 ----
 
+// 超限时不立刻抛错，而是把请求体读完丢弃再抛：客户端还在写的时候就回响应并断开，会让它收到 broken pipe 而不是错误码。
 async function readBody(req, limit) {
-  const declared = Number(req.headers['content-length'] ?? 0);
-  if (declared > limit) throw new ApiError('FILE_TOO_LARGE');
+  let over = Number(req.headers['content-length'] ?? 0) > limit;
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > limit) throw new ApiError('FILE_TOO_LARGE');
+    if (total > DRAIN_CAP) {
+      req.destroy();
+      throw new ApiError('FILE_TOO_LARGE');
+    }
+    if (over || total > limit) {
+      over = true;
+      chunks.length = 0;
+      continue;
+    }
     chunks.push(chunk);
   }
+  if (over) throw new ApiError('FILE_TOO_LARGE');
   return Buffer.concat(chunks);
 }
 
@@ -193,13 +210,28 @@ async function readJson(req) {
   }
 }
 
+// 只放行 http://<127.0.0.1|localhost|[::1]>:<显式端口>/…。先用原始字符串卡 authority 的形状，
+// 因为 WHATWG URL 会吞掉 :80、也会把 user@host 解析成合法地址。
+const LOOPBACK_AUTHORITY = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})(?=[/?#]|$)/;
+
 function isLoopbackRedirect(raw) {
+  const m = LOOPBACK_AUTHORITY.exec(raw);
+  if (!m || Number(m[2]) > 65535) return false;
   try {
     const u = new URL(raw);
-    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname) && u.port !== '';
+    return u.protocol === 'http:' && u.username === '' && u.password === '' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
   } catch {
     return false;
   }
+}
+
+// 与对象键顺序无关的规范化：递归按键排序后序列化。
+function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v !== null && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v);
 }
 
 function sha256b64url(s) {
@@ -208,11 +240,16 @@ function sha256b64url(s) {
 
 // ---- 假云端 ----
 
+function checkFault(flag, name) {
+  if (name && !FAULTS.has(name)) throw new Error(`${flag} 不认识的故障名 ${name}，可选：${[...FAULTS].join('、')}`);
+  return name;
+}
+
 export function parseArgs(argv) {
-  const opts = { port: 0, log: '', polls: 1, maxUploadBytes: 20 * 1024 * 1024, credits: 1000 };
+  const opts = { port: 0, log: '', polls: 1, maxUploadBytes: 20 * 1024 * 1024, credits: 1000, tokenTtlMs: DAY_MS, fault: '' };
   const num = (flag, v) => {
     const n = Number(v);
-    if (!Number.isInteger(n) || n < 0) throw new Error(`${flag} 需要非负整数`);
+    if (v === undefined || v === '' || !Number.isInteger(n) || n < 0) throw new Error(`${flag} 需要非负整数`);
     return n;
   };
   for (let i = 0; i < argv.length; i++) {
@@ -223,6 +260,8 @@ export function parseArgs(argv) {
     else if (flag === '--polls') opts.polls = num(flag, val);
     else if (flag === '--max-upload-bytes') opts.maxUploadBytes = num(flag, val);
     else if (flag === '--credits') opts.credits = num(flag, val);
+    else if (flag === '--token-ttl-ms') opts.tokenTtlMs = num(flag, val);
+    else if (flag === '--fault') opts.fault = checkFault(flag, val || (() => { throw new Error('--fault 需要一个故障名'); })());
     else throw new Error(`未知参数 ${flag}`);
     i++;
   }
@@ -230,13 +269,14 @@ export function parseArgs(argv) {
 }
 
 export async function startFakeCloud(options = {}) {
-  const opts = { port: 0, log: '', polls: 1, maxUploadBytes: 20 * 1024 * 1024, credits: 1000, ...options };
+  const opts = { port: 0, log: '', polls: 1, maxUploadBytes: 20 * 1024 * 1024, credits: 1000, tokenTtlMs: DAY_MS, fault: '', ...options };
+  checkFault('fault', opts.fault);
   const logPath = opts.log || join(mkdtempSync(join(tmpdir(), 'fake-cloud-')), 'requests.log');
   writeFileSync(logPath, '');
 
-  const user = { id: 'u_fake_1', email: 'fake@example.test', credits: opts.credits };
-  const tokens = new Map(); // 令牌 -> 受众
-  const codes = new Map(); // 授权码 -> { challenge, redirectUri }
+  const user = { id: '1001', email: 'fake@example.test', balanceCredits: opts.credits };
+  const tokens = new Map(); // 令牌 -> { audience, expiresAtMs }
+  const codes = new Map(); // 授权码 -> { challenge, redirectUri }，只认登录页签发的，用一次就删
   const generations = new Map();
   const idempotency = new Map(); // 幂等键 -> { fingerprint, id }
   const uploads = new Map();
@@ -244,13 +284,15 @@ export async function startFakeCloud(options = {}) {
   let chatSeq = 0;
   let origin = '';
 
-  const tokenExpiry = () => new Date(Date.now() + DAY_MS).toISOString();
-
   function authenticate(req, fault) {
     const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '');
-    if (!m || tokens.get(m[1]) !== 'desktop') throw new ApiError('TOKEN_INVALID');
-    if (fault === 'token_expired') throw new ApiError('TOKEN_EXPIRED');
+    const entry = m && tokens.get(m[1]);
+    if (!entry) throw new ApiError('TOKEN_INVALID');
+    if (entry.audience !== 'desktop') throw new ApiError('AUDIENCE_DENIED');
+    if (Date.now() >= entry.expiresAtMs || fault === 'token_expired') throw new ApiError('TOKEN_EXPIRED');
   }
+
+  const userView = () => ({ id: user.id, email: user.email, balanceCredits: user.balanceCredits });
 
   function findModel(id) {
     return MODELS.find((m) => m.modelId === id);
@@ -270,9 +312,9 @@ export async function startFakeCloud(options = {}) {
     };
   }
 
-  function buildOutputs(model, params) {
+  function buildOutputs(model, inputs) {
     const f = FIXTURES[model.type];
-    if (params?.inline === true) {
+    if (inputs?.inline === true) {
       return [{ kind: model.type, contentType: f.contentType, dataBase64: f.bytes.toString('base64') }];
     }
     return [{ kind: model.type, contentType: f.contentType, url: `${origin}${f.path}` }];
@@ -285,7 +327,7 @@ export async function startFakeCloud(options = {}) {
     if (fault === 'upstream_error') {
       g.status = 'failed';
       g.error = errorBody('UPSTREAM_FAILED').error;
-      user.credits += g.price;
+      user.balanceCredits += g.price;
       g.updatedAt = now;
     } else if (!g.stuck && g.polled > opts.polls) {
       g.status = 'succeeded';
@@ -296,9 +338,12 @@ export async function startFakeCloud(options = {}) {
   async function handleLogin(url, res) {
     const redirectUri = url.searchParams.get('redirect_uri') ?? '';
     const state = url.searchParams.get('state') ?? '';
-    if (!isLoopbackRedirect(redirectUri) || !state) throw new ApiError('INVALID_REQUEST', 'redirect_uri 必须是本机回环地址且带 state');
+    const challenge = url.searchParams.get('code_challenge') ?? '';
+    if (!isLoopbackRedirect(redirectUri)) throw new ApiError('INVALID_REQUEST', 'redirect_uri 必须是 http://127.0.0.1、localhost 或 [::1] 加显式端口');
+    if (!state) throw new ApiError('INVALID_REQUEST', '缺少 state');
+    if (!challenge || url.searchParams.get('code_challenge_method') !== 'S256') throw new ApiError('INVALID_REQUEST', '需要 code_challenge 和 code_challenge_method=S256');
     const code = `code_${randomBytes(8).toString('hex')}`;
-    codes.set(code, { challenge: url.searchParams.get('code_challenge') ?? '', redirectUri });
+    codes.set(code, { challenge, redirectUri });
     const back = new URL(redirectUri);
     back.searchParams.set('code', code);
     back.searchParams.set('state', state);
@@ -309,34 +354,42 @@ export async function startFakeCloud(options = {}) {
   async function handleExchange(req) {
     const body = await readJson(req);
     const { code, state, redirectUri, codeVerifier } = body;
-    if (typeof code !== 'string' || !code) throw new ApiError('INVALID_REQUEST', '缺少 code');
-    if (typeof state !== 'string' || !state) throw new ApiError('INVALID_REQUEST', '缺少 state');
-    const issued = codes.get(code);
-    if (issued) {
-      codes.delete(code);
-      if (typeof redirectUri === 'string' && redirectUri && redirectUri !== issued.redirectUri) throw new ApiError('CODE_INVALID');
-      if (issued.challenge && (typeof codeVerifier !== 'string' || sha256b64url(codeVerifier) !== issued.challenge)) {
-        throw new ApiError('CODE_INVALID', 'PKCE 校验失败');
-      }
+    for (const [name, v] of Object.entries({ code, state, redirectUri, codeVerifier })) {
+      if (typeof v !== 'string' || !v) throw new ApiError('INVALID_REQUEST', `缺少 ${name}`);
     }
+    // 不管校验成功与否，码都只能用这一次
+    const issued = codes.get(code);
+    codes.delete(code);
+    if (!issued) throw new ApiError('CODE_INVALID');
+    if (redirectUri !== issued.redirectUri) throw new ApiError('CODE_INVALID', '回调地址与登录时不一致');
+    if (sha256b64url(codeVerifier) !== issued.challenge) throw new ApiError('CODE_INVALID', 'PKCE 校验失败');
     const token = `desk_${randomBytes(16).toString('hex')}`;
-    tokens.set(token, 'desktop');
+    const expiresAtMs = Date.now() + opts.tokenTtlMs;
+    tokens.set(token, { audience: 'desktop', expiresAtMs });
     return {
       status: 200,
       body: {
-        token,
+        accessToken: token,
         tokenType: 'Bearer',
-        audience: 'desktop',
-        expiresAt: tokenExpiry(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
         state,
-        user: { id: user.id, email: user.email, credits: user.credits },
+        user: userView(),
       },
     };
+  }
+
+  function readInputs(body) {
+    const { inputs } = body;
+    if (inputs !== undefined && (inputs === null || typeof inputs !== 'object' || Array.isArray(inputs))) {
+      throw new ApiError('INVALID_REQUEST', 'inputs 必须是对象');
+    }
+    return inputs ?? {};
   }
 
   async function handleModelsEstimate(req) {
     const body = await readJson(req);
     if (typeof body.modelId !== 'string' || !body.modelId) throw new ApiError('INVALID_REQUEST', '缺少 modelId');
+    readInputs(body);
     const model = findModel(body.modelId);
     if (!model) throw new ApiError('MODEL_NOT_FOUND');
     return { status: 200, body: { modelId: model.modelId, credits: model.price } };
@@ -344,34 +397,35 @@ export async function startFakeCloud(options = {}) {
 
   async function handleSubmit(req, fault) {
     const body = await readJson(req);
-    const { modelId, params, idempotencyKey } = body;
+    const { modelId } = body;
+    const idempotencyKey = req.headers['idempotency-key'];
     if (typeof modelId !== 'string' || !modelId) throw new ApiError('INVALID_REQUEST', '缺少 modelId');
-    if (typeof idempotencyKey !== 'string' || !idempotencyKey) throw new ApiError('INVALID_REQUEST', '缺少 idempotencyKey');
-    if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
-      throw new ApiError('INVALID_REQUEST', 'params 必须是对象');
+    if (typeof idempotencyKey !== 'string' || !idempotencyKey) throw new ApiError('INVALID_REQUEST', '缺少请求头 Idempotency-Key');
+    const inputs = readInputs(body);
+
+    if (fault === 'idempotency_in_progress') throw new ApiError('IDEMPOTENCY_IN_PROGRESS');
+    // 先比幂等键，再看模型是否存在：同键换成任何别的模型（包括不存在、文本模型）都是冲突
+    const fingerprint = canonicalJson([modelId, inputs]);
+    const prior = idempotency.get(idempotencyKey);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) throw new ApiError('IDEMPOTENCY_KEY_REUSED');
+      return { status: 200, body: generationView(generations.get(prior.id)) };
     }
+
     const model = findModel(modelId);
     if (!model) throw new ApiError('MODEL_NOT_FOUND');
     if (model.type === 'text') throw new ApiError('INVALID_REQUEST', '文本模型请用 /v1/chat/completions');
-
-    const fingerprint = JSON.stringify([modelId, params ?? {}]);
-    const prior = idempotency.get(idempotencyKey);
-    if (prior) {
-      if (prior.fingerprint !== fingerprint) throw new ApiError('IDEMPOTENCY_CONFLICT');
-      return { status: 200, headers: { 'idempotent-replayed': 'true' }, body: generationView(generations.get(prior.id)) };
-    }
-
     if (fault === 'upstream_error') throw new ApiError('UPSTREAM_FAILED');
-    if (fault === 'insufficient_credits' || user.credits < model.price) throw new ApiError('INSUFFICIENT_CREDITS');
+    if (fault === 'insufficient_balance' || user.balanceCredits < model.price) throw new ApiError('INSUFFICIENT_BALANCE');
 
-    user.credits -= model.price;
+    user.balanceCredits -= model.price; // 冻结：可用余额立即减少，终态按实际用量结算（假云端结算额等于冻结额）
     const now = new Date().toISOString();
     const g = {
-      id: `gen_${++genSeq}`,
+      id: String(5000 + ++genSeq),
       modelId,
       status: 'processing',
       price: model.price,
-      outputs: buildOutputs(model, params),
+      outputs: buildOutputs(model, inputs),
       error: null,
       polled: 0,
       stuck: fault === 'stuck',
@@ -397,8 +451,7 @@ export async function startFakeCloud(options = {}) {
     const model = findModel(body.model);
     if (!model || model.type !== 'text') throw new ApiError('MODEL_NOT_FOUND');
     if (fault === 'upstream_error') throw new ApiError('UPSTREAM_FAILED');
-    if (fault === 'insufficient_credits' || user.credits < model.price) throw new ApiError('INSUFFICIENT_CREDITS');
-    user.credits -= model.price;
+    if (fault === 'insufficient_balance' || user.balanceCredits < model.price) throw new ApiError('INSUFFICIENT_BALANCE');
 
     const reply = ['你好，', '这是假云端的', '固定回复。'];
     const promptChars = body.messages.reduce((n, m) => n + String(m?.content ?? '').length, 0);
@@ -408,32 +461,39 @@ export async function startFakeCloud(options = {}) {
     const id = `chatcmpl-${++chatSeq}`;
     const created = Math.floor(Date.now() / 1000);
     const base = { id, created, model: model.modelId };
-    const headers = { 'x-credits-charged': String(model.price) };
+    // 云端在响应发完之后才按用量结算，所以没有扣费响应头；流中途断开时按冻结额结算
+    const settle = () => { user.balanceCredits -= model.price; };
 
     if (body.stream === true) {
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', ...headers });
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const send = (obj) => res.write(`data: ${typeof obj === 'string' ? obj : JSON.stringify(obj)}\n\n`);
       const chunk = (delta, finish, extra = {}) => ({
         ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
       });
       send(chunk({ role: 'assistant', content: reply[0] }, null));
+      if (fault === 'stream_abort') {
+        await new Promise((r) => setTimeout(r, 50)); // 让第一块先到客户端，再断开
+        settle();
+        res.socket?.destroy();
+        return null;
+      }
       for (const part of reply.slice(1)) send(chunk({ content: part }, null));
       send(chunk({}, 'stop'));
       send({ ...base, object: 'chat.completion.chunk', choices: [], usage });
       send('[DONE]');
       res.end();
+      settle();
       return null;
     }
-    return {
-      status: 200,
-      headers,
-      body: {
-        ...base,
-        object: 'chat.completion',
-        choices: [{ index: 0, message: { role: 'assistant', content: reply.join('') }, finish_reason: 'stop' }],
-        usage,
-      },
-    };
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({
+      ...base,
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: reply.join('') }, finish_reason: 'stop' }],
+      usage,
+    }));
+    settle();
+    return null;
   }
 
   async function handleUpload(req) {
@@ -500,7 +560,7 @@ export async function startFakeCloud(options = {}) {
     if (is('POST', '/auth/exchange')) return handleExchange(req);
 
     authenticate(req, fault);
-    if (is('GET', '/me')) return { status: 200, body: { id: user.id, email: user.email, credits: user.credits } };
+    if (is('GET', '/me')) return { status: 200, body: userView() };
     if (is('GET', '/models')) {
       const data = MODELS.map(({ modelId, type, name, priceNote, uiSchema, inputLimits }) => ({
         modelId, type, name, priceNote, uiSchema, inputLimits,
@@ -520,12 +580,19 @@ export async function startFakeCloud(options = {}) {
     const started = Date.now();
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const faultParam = url.searchParams.get('fault') ?? '';
-    const fault = FAULTS.has(faultParam) ? faultParam : '';
-    res.on('finish', () => {
-      const line = { ts: new Date().toISOString(), method: req.method, path: url.pathname, status: res.statusCode, ms: Date.now() - started };
+    const fault = FAULTS.has(faultParam) ? faultParam : opts.fault;
+    // 上传文件的下载地址本身就是 24 小时可读的凭据，日志里不留
+    const logPathname = url.pathname.startsWith('/tmp/') ? '/tmp/up_<redacted>' : url.pathname;
+    let logged = false;
+    const writeLog = () => {
+      if (logged) return;
+      logged = true;
+      const line = { ts: new Date().toISOString(), method: req.method, path: logPathname, status: res.statusCode, ms: Date.now() - started };
       if (fault) line.fault = fault;
       appendFileSync(logPath, `${JSON.stringify(line)}\n`);
-    });
+    };
+    res.on('finish', writeLog);
+    res.on('close', writeLog);
     try {
       const out = await route(req, res, url, fault);
       if (out === null) return;
