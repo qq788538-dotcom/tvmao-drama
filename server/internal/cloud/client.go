@@ -2,11 +2,14 @@
 //
 // 云端只负责用户登录和模型接口，桌面端数据全部留在本机。Client 不落盘、不打日志，
 // 令牌只在发请求的一刻由调用方的回调取出，不保存在 Client 里，也不会出现在错误文本里。
+// 云端返回的 message 同样不进错误文本（云端可能回显请求内容），要看时读 APIError.Message。
 package cloud
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,16 +35,24 @@ const (
 
 // 错误码，与契约文档的错误表一一对应。
 const (
-	CodeTokenInvalid        = "TOKEN_INVALID"
-	CodeTokenExpired        = "TOKEN_EXPIRED"
-	CodeInsufficientCredits = "INSUFFICIENT_CREDITS"
-	CodeModelNotFound       = "MODEL_NOT_FOUND"
-	CodeGenerationNotFound  = "GENERATION_NOT_FOUND"
-	CodeUpstreamFailed      = "UPSTREAM_FAILED"
-	CodeFileTooLarge        = "FILE_TOO_LARGE"
-	CodeInvalidRequest      = "INVALID_REQUEST"
-	CodeCodeInvalid         = "CODE_INVALID"
-	CodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
+	CodeTokenInvalid          = "TOKEN_INVALID"
+	CodeTokenExpired          = "TOKEN_EXPIRED"
+	CodeTokenRevoked          = "TOKEN_REVOKED"
+	CodeAudienceDenied        = "AUDIENCE_DENIED"
+	CodeInsufficientBalance   = "INSUFFICIENT_BALANCE"
+	CodeModelNotFound         = "MODEL_NOT_FOUND"
+	CodeGenerationNotFound    = "GENERATION_NOT_FOUND"
+	CodeInvalidRequest        = "INVALID_REQUEST"
+	CodeCodeInvalid           = "CODE_INVALID"
+	CodeFileTooLarge          = "FILE_TOO_LARGE"
+	CodeIdempotencyKeyReused  = "IDEMPOTENCY_KEY_REUSED"
+	CodeIdempotencyInProgress = "IDEMPOTENCY_IN_PROGRESS"
+	CodeRateLimited           = "RATE_LIMITED"
+	CodeUpstreamFailed        = "UPSTREAM_FAILED"
+	CodeUpstreamUnavailable   = "UPSTREAM_UNAVAILABLE"
+
+	// CodeUnknownError 不在契约里：响应不是统一错误体，又没有一个能归类的状态码时，客户端自己给的码。
+	CodeUnknownError = "UNKNOWN_ERROR"
 )
 
 // 任务状态，只有 succeeded 和 failed 是终态。
@@ -57,16 +68,23 @@ var ErrNotConfigured = errors.New("未配置云端：请设置环境变量 " + O
 // ErrNoToken 表示没有可用的令牌，调用方需要先登录。
 var ErrNoToken = errors.New("没有云端令牌，请先登录")
 
-// APIError 是云端返回的统一错误体。
+// ErrUnexpectedRedirect 表示云端回了 3xx。契约里没有重定向，客户端不跟随（跟随会把 Authorization 带到别处）。
+var ErrUnexpectedRedirect = errors.New("云端返回了重定向，契约里没有重定向")
+
+// ErrStateMismatch 表示 exchange 响应里的 state 与请求的不一致，令牌不应被采用。
+var ErrStateMismatch = errors.New("云端返回的 state 与请求的不一致")
+
+// APIError 是云端返回的统一错误体。Error() 只含错误码和 HTTP 状态，不含 Message。
 type APIError struct {
 	Status    int // HTTP 状态码
 	Code      string
-	Message   string
+	Message   string // 云端给人看的说明，可能回显请求内容，调用方要用时显式读取，不要写日志
 	Retryable bool
+	RequestID string // 云端附带的排障 ID，可能为空
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("云端错误 %s（HTTP %d）：%s", e.Code, e.Status, e.Message)
+	return fmt.Sprintf("云端错误 %s（HTTP %d）", e.Code, e.Status)
 }
 
 // IsCode 判断 err 链里是否有指定错误码的 APIError。
@@ -75,23 +93,30 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &ae) && ae.Code == code
 }
 
-// IsAuthError 表示令牌无效或过期，需要重新登录。
+// IsAuthError 表示令牌无效、过期或被撤销，调用方应转为未登录并要求重新登录。
 func IsAuthError(err error) bool {
-	return IsCode(err, CodeTokenInvalid) || IsCode(err, CodeTokenExpired)
+	return IsCode(err, CodeTokenInvalid) || IsCode(err, CodeTokenExpired) || IsCode(err, CodeTokenRevoked)
 }
 
-// TokenFunc 每次请求前现取令牌。返回空串或错误时请求不会发出。
+// IsRetryable 表示云端说原样重试可能成功。网络错误不在此列：调用方自己判断。
+func IsRetryable(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Retryable
+}
+
+// TokenFunc 每次请求前现取令牌，受这次调用的总时限约束（ctx 带截止时间）。返回空串或错误时请求不会发出。
 type TokenFunc func(ctx context.Context) (string, error)
 
 // Options 构造 Client 的参数。
 type Options struct {
-	// Origin 云端地址，形如 https://host，不带路径。空表示未配置，所有方法返回 ErrNotConfigured。
+	// Origin 云端地址，形如 https://host[:port]，不带路径、查询串、片段、用户名密码。空表示未配置，所有方法返回 ErrNotConfigured。
 	Origin string
-	// Token 现取令牌的回调。
+	// Token 现取令牌的回调。Exchange 和 LoginURL 不需要它。
 	Token TokenFunc
 	// HTTPClient 默认 &http.Client{}。超时由 Timeout 用 context 控制，不要在这里设 Timeout。
+	// NewClient 会复制它并关掉重定向跟随。
 	HTTPClient *http.Client
-	// Timeout 是除上传外每个调用的总时限，默认 30 秒。
+	// Timeout 是除上传外每个调用的总时限（含取令牌），默认 30 秒。
 	Timeout time.Duration
 	// UploadTimeout 是上传的总时限，默认 5 分钟。
 	UploadTimeout time.Duration
@@ -112,22 +137,22 @@ func OriginFromEnv() string { return strings.TrimSpace(os.Getenv(OriginEnv)) }
 // NewClient 构造 Client。Origin 不是合法的 http(s) 地址时返回错误；Origin 为空不算错，
 // 方法调用时才返回 ErrNotConfigured，这样没配云端的桌面端照常启动。
 func NewClient(opts Options) (*Client, error) {
-	origin := strings.TrimRight(strings.TrimSpace(opts.Origin), "/")
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-			return nil, fmt.Errorf("云端地址 %s 不合法：需要形如 https://host 的地址", OriginEnv)
-		}
+	origin, err := normalizeOrigin(opts.Origin)
+	if err != nil {
+		return nil, err
 	}
+	hc := &http.Client{}
+	if opts.HTTPClient != nil {
+		cp := *opts.HTTPClient
+		hc = &cp
+	}
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c := &Client{
 		origin:        origin,
 		token:         opts.Token,
-		http:          opts.HTTPClient,
+		http:          hc,
 		timeout:       opts.Timeout,
 		uploadTimeout: opts.UploadTimeout,
-	}
-	if c.http == nil {
-		c.http = &http.Client{}
 	}
 	if c.timeout <= 0 {
 		c.timeout = defaultTimeout
@@ -138,16 +163,37 @@ func NewClient(opts Options) (*Client, error) {
 	return c, nil
 }
 
+func normalizeOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	bad := fmt.Errorf("云端地址 %s 不合法：需要形如 https://host[:port] 的地址，不能带路径、查询串、片段或用户名密码", OriginEnv)
+	// 空查询串（https://host?）和空片段（https://host#）解析后看不出来，直接按字符拒绝
+	if strings.ContainsAny(raw, "?#") {
+		return "", bad
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" || u.User != nil || u.Hostname() == "" {
+		return "", bad
+	}
+	if p := strings.Trim(u.Path, "/"); p != "" {
+		return "", bad
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
 // Configured 表示是否配置了云端地址。
 func (c *Client) Configured() bool { return c.origin != "" }
 
 // ---- 数据类型，字段名与契约一致 ----
 
-// User 是 GET /me 的响应。
+// User 是 GET /me 的响应，也是 exchange 响应里的 user。ID 是不透明字符串，不要解析。
+// BalanceCredits 是可用余额，已扣除在途任务的冻结。
 type User struct {
-	ID      string `json:"id"`
-	Email   string `json:"email"`
-	Credits int64  `json:"credits"`
+	ID             string `json:"id"`
+	Email          string `json:"email"`
+	BalanceCredits int64  `json:"balanceCredits"`
 }
 
 // Model 是裁剪后的模型。UISchema 和 InputLimits 保持原始 JSON，由调用方按需解析。
@@ -160,27 +206,28 @@ type Model struct {
 	InputLimits json.RawMessage `json:"inputLimits,omitempty"`
 }
 
-// EstimateRequest 是估价入参。
+// EstimateRequest 是估价入参。Inputs 缺省等价于 {}。
 type EstimateRequest struct {
 	ModelID string         `json:"modelId"`
-	Params  map[string]any `json:"params,omitempty"`
+	Inputs  map[string]any `json:"inputs,omitempty"`
 }
 
-// Estimate 是估价结果，只估算不扣费。
+// Estimate 是估价结果：提交时会冻结的额度，对按量计费的模型是上限不是实价。只估算，不冻结。
 type Estimate struct {
 	ModelID string `json:"modelId"`
 	Credits int64  `json:"credits"`
 }
 
-// SubmitRequest 是提交生成的入参。IdempotencyKey 必填：同一个键重复提交返回同一个任务，不重复扣费，
-// 所以网络超时后用同一个键重试是安全的。
+// SubmitRequest 是提交生成的入参。IdempotencyKey 必填，作为请求头 Idempotency-Key 发出（不进请求体）：
+// 同一个键、同样内容重复提交返回同一个任务，不重复冻结，所以网络超时后用同一个键重试是安全的。
+// failed 是终态，重做要换新键。
 type SubmitRequest struct {
 	ModelID        string         `json:"modelId"`
-	Params         map[string]any `json:"params,omitempty"`
-	IdempotencyKey string         `json:"idempotencyKey"`
+	Inputs         map[string]any `json:"inputs,omitempty"`
+	IdempotencyKey string         `json:"-"`
 }
 
-// Output 是一个产物，URL 与 DataBase64 二选一。
+// Output 是一个产物，URL 与 DataBase64 二选一。URL 自返回起至少 1 小时有效，应立即下载到本机。
 type Output struct {
 	Kind        string `json:"kind"` // image / video / audio
 	ContentType string `json:"contentType"`
@@ -195,7 +242,7 @@ type GenerationError struct {
 	Retryable bool   `json:"retryable"`
 }
 
-// Generation 是任务对象。
+// Generation 是任务对象。ID 是不透明字符串。CreditsCharged 在 processing 期是冻结额，终态是结算额。
 type Generation struct {
 	ID             string           `json:"id"`
 	ModelID        string           `json:"modelId"`
@@ -221,7 +268,7 @@ func (g *Generation) PollAfter(fallback time.Duration) time.Duration {
 	return fallback
 }
 
-// Upload 是临时上传的结果，URL 可公网读取，ExpiresAt 之后失效（24 小时）。
+// Upload 是临时上传的结果，URL 可公网读取、本身就是凭据（别写日志），ExpiresAt 之后失效（24 小时）。
 type Upload struct {
 	URL         string    `json:"url"`
 	ExpiresAt   time.Time `json:"expiresAt"`
@@ -229,12 +276,75 @@ type Upload struct {
 	ContentType string    `json:"contentType"`
 }
 
+// ExchangeRequest 是用授权码换令牌的入参，字段含义见契约第 1 节。
+type ExchangeRequest struct {
+	Code         string `json:"code"`
+	State        string `json:"state"`
+	RedirectURI  string `json:"redirectUri"`
+	CodeVerifier string `json:"codeVerifier"`
+}
+
+// Session 是 exchange 的结果。AccessToken 是凭据，String 会把它隐去，别自己拼进日志。
+type Session struct {
+	AccessToken string    `json:"accessToken"`
+	TokenType   string    `json:"tokenType"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	State       string    `json:"state"`
+	User        User      `json:"user"`
+}
+
+func (s Session) String() string {
+	return fmt.Sprintf("Session{user=%s expiresAt=%s token=<redacted>}", s.User.ID, s.ExpiresAt.Format(time.RFC3339))
+}
+
+// CodeChallenge 算 PKCE 的 code_challenge：base64url(sha256(verifier))，不带填充。
+func CodeChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
 // ---- 接口方法 ----
 
-// Me 返回当前用户和积分余额。
+// LoginURL 拼出让用户在系统浏览器里打开的登录地址（契约第 1 节第 2 步）。纯函数，不发请求，不需要令牌。
+// redirectURI 必须是本机回环回调，是否合法由云端校验。
+func (c *Client) LoginURL(redirectURI, state, codeChallenge string) (string, error) {
+	if c.origin == "" {
+		return "", ErrNotConfigured
+	}
+	if redirectURI == "" || state == "" || codeChallenge == "" {
+		return "", errors.New("登录地址需要 redirectURI、state 和 codeChallenge")
+	}
+	q := url.Values{}
+	q.Set("redirect_uri", redirectURI)
+	q.Set("state", state)
+	q.Set("code_challenge", codeChallenge)
+	q.Set("code_challenge_method", "S256")
+	return c.origin + apiPrefix + "/auth/login?" + q.Encode(), nil
+}
+
+// Exchange 用登录回跳里的授权码换令牌。不需要令牌（不调 Token 回调）。
+// 授权码一次有效，失败后要重新走登录。返回的 state 与请求不一致时返回 ErrStateMismatch。
+func (c *Client) Exchange(ctx context.Context, req ExchangeRequest) (*Session, error) {
+	if req.Code == "" || req.State == "" || req.RedirectURI == "" || req.CodeVerifier == "" {
+		return nil, errors.New("换令牌需要 code、state、redirectUri 和 codeVerifier")
+	}
+	var out Session
+	if err := c.doJSON(ctx, request{method: http.MethodPost, path: "/auth/exchange", noAuth: true}, req, &out); err != nil {
+		return nil, err
+	}
+	if out.AccessToken == "" {
+		return nil, errors.New("云端响应缺少 accessToken")
+	}
+	if out.State != req.State {
+		return nil, ErrStateMismatch
+	}
+	return &out, nil
+}
+
+// Me 返回当前用户和可用余额。
 func (c *Client) Me(ctx context.Context) (*User, error) {
 	var out User
-	if err := c.doJSON(ctx, http.MethodGet, "/me", nil, &out); err != nil {
+	if err := c.doJSON(ctx, request{method: http.MethodGet, path: "/me"}, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -245,40 +355,41 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	var out struct {
 		Data []Model `json:"data"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/models", nil, &out); err != nil {
+	if err := c.doJSON(ctx, request{method: http.MethodGet, path: "/models"}, nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
 }
 
-// Estimate 估算一次生成要扣多少积分。
+// Estimate 估算一次生成要冻结多少积分。
 func (c *Client) Estimate(ctx context.Context, req EstimateRequest) (*Estimate, error) {
 	var out Estimate
-	if err := c.doJSON(ctx, http.MethodPost, "/models/estimate", req, &out); err != nil {
+	if err := c.doJSON(ctx, request{method: http.MethodPost, path: "/models/estimate"}, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// SubmitGeneration 提交一次生成。IdempotencyKey 为空时不发请求直接报错，免得误扣费后无法安全重试。
+// SubmitGeneration 提交一次生成。IdempotencyKey 为空时不发请求直接报错，免得误冻结后无法安全重试。
 func (c *Client) SubmitGeneration(ctx context.Context, req SubmitRequest) (*Generation, error) {
 	if req.IdempotencyKey == "" {
 		return nil, errors.New("提交生成需要幂等键")
 	}
+	spec := request{method: http.MethodPost, path: "/generations", header: http.Header{"Idempotency-Key": {req.IdempotencyKey}}}
 	var out Generation
-	if err := c.doJSON(ctx, http.MethodPost, "/generations", req, &out); err != nil {
+	if err := c.doJSON(ctx, spec, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// GetGeneration 查询任务，重复调用安全。
+// GetGeneration 查询任务，重复调用安全。令牌过期后重新登录，仍可用任务 ID 继续轮询。
 func (c *Client) GetGeneration(ctx context.Context, id string) (*Generation, error) {
 	if id == "" {
 		return nil, errors.New("任务 ID 不能为空")
 	}
 	var out Generation
-	if err := c.doJSON(ctx, http.MethodGet, "/generations/"+url.PathEscape(id), nil, &out); err != nil {
+	if err := c.doJSON(ctx, request{method: http.MethodGet, path: "/generations/" + url.PathEscape(id)}, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -286,6 +397,10 @@ func (c *Client) GetGeneration(ctx context.Context, id string) (*Generation, err
 
 // UploadTemp 把一个文件临时放到云端，换一个 24 小时内可公网读取的地址。
 // contentType 为空时按 application/octet-stream 上传。r 被流式读取，不会整个读进内存。
+//
+// 请求带 Expect: 100-continue：云端在读请求体之前就判定超限（413）时，客户端收到响应就不再发请求体，
+// 调用方拿到的是 FILE_TOO_LARGE 而不是写到一半的 broken pipe。这依赖 Transport 的 ExpectContinueTimeout
+// （默认 Transport 是 1 秒；自定义 Transport 没设就不等，仍可能写失败）。
 func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r io.Reader) (*Upload, error) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -305,8 +420,16 @@ func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r
 		}
 		pw.CloseWithError(err)
 	}()
+	spec := request{
+		method:      http.MethodPost,
+		path:        "/uploads",
+		body:        pr,
+		contentType: mw.FormDataContentType(),
+		header:      http.Header{"Expect": {"100-continue"}},
+		timeout:     c.uploadTimeout,
+	}
 	var out Upload
-	err := c.do(ctx, c.uploadTimeout, http.MethodPost, "/uploads", pr, mw.FormDataContentType(), &out)
+	err := c.do(ctx, spec, &out)
 	pr.Close()
 	if err != nil {
 		return nil, err
@@ -315,11 +438,14 @@ func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r
 }
 
 // ChatBaseURL 给 OpenAI 兼容客户端用：返回 base URL（已含 /api/v1/desktop/v1）和当前令牌，
-// 令牌当作 API key，对话请求由 OpenAI 兼容客户端自己发。这里不发请求，所以没有 401 和超时。
+// 令牌当作 API key，对话请求由 OpenAI 兼容客户端自己发。这里不发请求，所以没有 401。
+// 对话没有幂等键，流中途断开按网络错误处理，不要自动重试。
 func (c *Client) ChatBaseURL(ctx context.Context) (baseURL, token string, err error) {
 	if c.origin == "" {
 		return "", "", ErrNotConfigured
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	token, err = c.currentToken(ctx)
 	if err != nil {
 		return "", "", err
@@ -329,13 +455,29 @@ func (c *Client) ChatBaseURL(ctx context.Context) (baseURL, token string, err er
 
 // ---- 内部实现 ----
 
+type request struct {
+	method      string
+	path        string
+	body        io.Reader
+	contentType string
+	header      http.Header
+	noAuth      bool          // 登录相关接口不需要令牌
+	timeout     time.Duration // 0 表示用 Client 的默认总时限
+}
+
 func (c *Client) currentToken(ctx context.Context) (string, error) {
 	if c.token == nil {
 		return "", ErrNoToken
 	}
 	tok, err := c.token(ctx)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", wrapTransportError(ctx.Err())
+		}
+		return "", fmt.Errorf("取云端令牌失败：%w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", wrapTransportError(err)
 	}
 	if tok == "" {
 		return "", ErrNoToken
@@ -343,39 +485,53 @@ func (c *Client) currentToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) error {
-	var body io.Reader
-	ctype := ""
+func (c *Client) doJSON(ctx context.Context, spec request, in, out any) error {
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
 			return fmt.Errorf("编码请求失败：%w", err)
 		}
-		body = bytes.NewReader(b)
-		ctype = "application/json"
+		spec.body = bytes.NewReader(b)
+		spec.contentType = "application/json"
 	}
-	return c.do(ctx, c.timeout, method, path, body, ctype, out)
+	return c.do(ctx, spec, out)
 }
 
-func (c *Client) do(ctx context.Context, timeout time.Duration, method, path string, body io.Reader, ctype string, out any) error {
+func (c *Client) do(ctx context.Context, spec request, out any) error {
 	if c.origin == "" {
 		return ErrNotConfigured
 	}
-	token, err := c.currentToken(ctx)
-	if err != nil {
-		return err
+	timeout := spec.timeout
+	if timeout <= 0 {
+		timeout = c.timeout
 	}
+	// 总时限从这里开始算，取令牌也在里面
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, method, c.origin+apiPrefix+path, body)
+	var token string
+	if !spec.noAuth {
+		var err error
+		if token, err = c.currentToken(ctx); err != nil {
+			return err
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, spec.method, c.origin+apiPrefix+spec.path, spec.body)
 	if err != nil {
 		return fmt.Errorf("构造请求失败：%w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	for k, vs := range spec.header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "application/json")
-	if ctype != "" {
-		req.Header.Set("Content-Type", ctype)
+	if spec.contentType != "" {
+		req.Header.Set("Content-Type", spec.contentType)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -389,6 +545,9 @@ func (c *Client) do(ctx context.Context, timeout time.Duration, method, path str
 	}
 	if len(data) > maxResponseBytes {
 		return errors.New("云端响应过大")
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w（HTTP %d）", ErrUnexpectedRedirect, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return parseAPIError(resp.StatusCode, data)
@@ -417,6 +576,7 @@ func parseAPIError(status int, data []byte) error {
 			Code      string `json:"code"`
 			Message   string `json:"message"`
 			Retryable bool   `json:"retryable"`
+			RequestID string `json:"requestId"`
 		} `json:"error"`
 	}
 	ae := &APIError{Status: status}
@@ -424,18 +584,26 @@ func parseAPIError(status int, data []byte) error {
 		ae.Code = body.Error.Code
 		ae.Message = body.Error.Message
 		ae.Retryable = body.Error.Retryable
+		ae.RequestID = body.Error.RequestID
 		return ae
 	}
-	// 不是统一错误体（网关错误页等）：按状态码归类，不回显响应内容
+	// 不是统一错误体（网关错误页、云端现有接口的字符串 error 等）：按状态码归类，不回显响应内容
 	ae.Message = http.StatusText(status)
 	switch {
 	case status == http.StatusUnauthorized:
 		ae.Code = CodeTokenInvalid
+	case status == http.StatusTooManyRequests:
+		ae.Code, ae.Retryable = CodeRateLimited, true
+	case status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
+		ae.Code, ae.Retryable = CodeUpstreamUnavailable, true
 	case status >= 500:
-		ae.Code = CodeUpstreamFailed
-		ae.Retryable = true
-	default:
+		ae.Code, ae.Retryable = CodeUpstreamFailed, true
+	case status == http.StatusRequestEntityTooLarge:
+		ae.Code = CodeFileTooLarge
+	case status == http.StatusBadRequest:
 		ae.Code = CodeInvalidRequest
+	default:
+		ae.Code = CodeUnknownError
 	}
 	return ae
 }
