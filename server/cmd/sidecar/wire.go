@@ -53,6 +53,8 @@ type app struct {
 // env 是上游模式需要的云端账号，不传等于没接云端（所有上游都是自填）。
 func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dataDir, version string, envs ...upstreamEnv) (*app, error) {
 	env := firstEnv(envs)
+	// 上游模式在这里一次性初始化成显式值：此后任何写入口（清 Key、清模型独立上游…）都不会再把模式推断成 cloud。
+	env.initMode(conn)
 	catalog := env.catalog(conn)
 	signer := apphttp.NewMediaSigner(storage)
 	// 对象存储（用户自配 TOS/OSS）：本机视频/音频经它交给上游。
@@ -128,7 +130,8 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 	cliStore := cliapi.WithChangeNotifier(projectsRepo, hub)
 	deps.CLI = apphttp.NewCLIHandler(
 		cliapi.NewService(cliStore, signer.Sign).
-			WithGeneration(genW.CanvasGen, modelsRepo).
+			// 模型查找走目录：云端模式下云端独有的模型 ID 也查得到，提交时由生成入口给出「云端模式暂不支持」，而不是「模型不存在」。
+			WithGeneration(genW.CanvasGen, catalog).
 			// 合规校验复用网页那一个 library.SeedanceService：状态挂在 object_key 上，两条路共用一份。
 			WithSeedance(librarySeedanceSvc, storage),
 		cliapi.NewSQLiteIdempotency(conn),

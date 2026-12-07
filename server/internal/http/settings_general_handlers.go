@@ -174,19 +174,6 @@ func (h *generalSettingsHandler) putUpstream(w nethttp.ResponseWriter, r *nethtt
 			}
 		}
 	}
-	// 升级用户没有显式选过模式、模式是推断出来的 custom：清掉 Key 会让「没有 Key 且配了云端」把他悄悄推断成 cloud，
-	// 所以清之前先把 custom 记成显式选择。
-	if body.ClearAPIKey {
-		if ms, err := h.modeState(); err != nil {
-			scWriteError(w, err)
-			return
-		} else if !ms.Explicit && ms.Mode == models.ModeCustom {
-			if err := h.d.Settings.Set(models.SettingUpstreamMode, string(models.ModeCustom)); err != nil {
-				scWriteError(w, err)
-				return
-			}
-		}
-	}
 	// API Key 没有内置默认值、不参与内置默认值合并，直接写 settings。
 	if body.APIKey != nil || body.ClearAPIKey {
 		if err := h.d.Settings.Set(settingUpstreamAPIKey, newKey); err != nil {

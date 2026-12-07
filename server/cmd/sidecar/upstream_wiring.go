@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/account"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/cloud"
@@ -25,18 +26,42 @@ type modeSettings struct {
 	models.ModeSource
 }
 
+// pinSettings 是设置仓库加「模式没有合法值才写」的原子写入，供 models.NewModeSource 把推断结果一次性落成显式值。
+type pinSettings struct {
+	*settings.SQLiteRepository
+	db *sql.DB
+}
+
+// PinUpstreamModeIfUnset 满足 models.ModePinner：upstream_mode 没有合法值（没有这一行、空串或不认识的值）才写入 mode；
+// 已有合法值（包括用户刚好在这一刻显式选的）原样不动。一条语句，没有「先读后写」的竞态。
+func (p pinSettings) PinUpstreamModeIfUnset(mode models.UpstreamMode) error {
+	_, err := p.db.Exec(`INSERT INTO settings ("key", value) VALUES (?, ?)
+		ON CONFLICT ("key") DO UPDATE SET value = excluded.value
+		WHERE trim(settings.value) NOT IN (?, ?)`,
+		models.SettingUpstreamMode, string(mode), string(models.ModeCloud), string(models.ModeCustom))
+	return err
+}
+
 // settings 造一份带模式来源的设置仓库。
 func (e upstreamEnv) settings(conn *sql.DB) *modeSettings {
 	repo := settings.NewSQLiteRepository(conn)
-	return &modeSettings{SQLiteRepository: repo, ModeSource: e.modeSource(repo, models.NewSQLiteRepository(conn))}
+	return &modeSettings{SQLiteRepository: repo, ModeSource: e.modeSource(conn, models.NewSQLiteRepository(conn))}
 }
 
-func (e upstreamEnv) modeSource(repo *settings.SQLiteRepository, modelsRepo *models.SQLiteRepository) models.ModeSource {
+func (e upstreamEnv) modeSource(conn *sql.DB, modelsRepo *models.SQLiteRepository) models.ModeSource {
 	var session models.CloudSession
 	if e.acct != nil {
 		session = e.acct
 	}
-	return models.NewModeSource(repo, modelsRepo.AnyOwnUpstream, session)
+	return models.NewModeSource(pinSettings{SQLiteRepository: settings.NewSQLiteRepository(conn), db: conn}, modelsRepo.AnyOwnUpstream, session)
+}
+
+// initMode 在启动时把上游模式初始化成显式值（推断一次、立即落库）。此后清 Key、清模型独立上游等任何写入口都不会再触发推断；
+// 只有 PUT /settings/upstream-mode 能改。失败只记日志：之后每次读取模式都会再试，试不成功读取就报错，不会落到 cloud。
+func (e upstreamEnv) initMode(conn *sql.DB) {
+	if _, err := e.modeSource(conn, models.NewSQLiteRepository(conn)).UpstreamMode(); err != nil {
+		log.Printf("初始化上游模式失败（之后读取时会重试，失败时不会按云端处理）: %v", err)
+	}
 }
 
 // catalog 造按模式给出模型列表的目录：网页的 /models 和 miaoju 的 /cli/models 共用它，所以两边一致。
@@ -46,7 +71,7 @@ func (e upstreamEnv) catalog(conn *sql.DB) *models.ModelCatalog {
 	if e.acct != nil {
 		api = cloudGateway{acct: e.acct}
 	}
-	return models.NewModelCatalog(modelsRepo, e.modeSource(settings.NewSQLiteRepository(conn), modelsRepo), api)
+	return models.NewModelCatalog(modelsRepo, e.modeSource(conn, modelsRepo), api)
 }
 
 func firstEnv(env []upstreamEnv) upstreamEnv {
@@ -79,14 +104,45 @@ func (g cloudGateway) client() (cloudModelsAPI, error) {
 	return nil, errors.New("云端接口不可用")
 }
 
+// bind 取令牌，并核对账号还是 ctx 里那个身份快照（取令牌前后各核对一次）：
+// 目录按身份 A 的键缓存，请求却用了刚登录的 B 的令牌，B 的列表就会被缓存到 A 的键下。核对不过返回 ErrCloudIdentityChanged，不发请求。
+// 云端客户端自己在发请求时再取一次令牌，所以返回的 same 要在请求返回后再核对一次：这期间账号变过，这份结果就作废。
+// ctx 里没有身份快照（直接调用）时不核对。
+func (g cloudGateway) bind(ctx context.Context) (tok string, same func() bool, err error) {
+	want, bound := models.CloudIdentityFrom(ctx)
+	same = func() bool {
+		if !bound {
+			return true
+		}
+		uid, origin, ok := g.acct.Identity()
+		return ok && uid == want.UserID && origin == want.Origin
+	}
+	if !same() {
+		return "", same, models.ErrCloudIdentityChanged
+	}
+	tok, _ = g.acct.Token(ctx)
+	if !same() {
+		return "", same, models.ErrCloudIdentityChanged
+	}
+	return tok, same, nil
+}
+
 func (g cloudGateway) Models(ctx context.Context) ([]cloud.Model, error) {
 	api, err := g.client()
 	if err != nil {
 		return nil, err
 	}
-	tok, _ := g.acct.Token(ctx)
+	tok, same, err := g.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out, err := api.Models(ctx)
-	g.acct.RejectOnAuthError(tok, err)
+	if g.acct.RejectOnAuthError(tok, err) {
+		return nil, err // TOKEN_ 错误原样交给目录：它只清发请求时那个身份的缓存
+	}
+	if !same() {
+		return nil, models.ErrCloudIdentityChanged
+	}
 	return out, err
 }
 
@@ -95,8 +151,16 @@ func (g cloudGateway) Estimate(ctx context.Context, req cloud.EstimateRequest) (
 	if err != nil {
 		return nil, err
 	}
-	tok, _ := g.acct.Token(ctx)
+	tok, same, err := g.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out, err := api.Estimate(ctx, req)
-	g.acct.RejectOnAuthError(tok, err)
+	if g.acct.RejectOnAuthError(tok, err) {
+		return nil, err // TOKEN_ 错误原样交给目录：它只清发请求时那个身份的缓存
+	}
+	if !same() {
+		return nil, models.ErrCloudIdentityChanged
+	}
 	return out, err
 }

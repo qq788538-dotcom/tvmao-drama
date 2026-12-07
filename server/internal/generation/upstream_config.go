@@ -43,3 +43,23 @@ func (s *Service) upstreamCredentials(userID int64, model *models.ModelConfig) (
 	}
 	return apiKey, baseDomain, nil
 }
+
+// cloudModeActive 报告当前是不是云端模式。设置没带模式来源（单测、没接云端的装配）一律是自填。
+// 读模式出错时按「不是云端」处理：自填路径随后自己的读配置会报同一个错，不会因此多放行或多拦截什么。
+func (s *Service) cloudModeActive() bool {
+	src, ok := s.settings.(models.ModeSource)
+	if !ok {
+		return false
+	}
+	st, err := src.UpstreamMode()
+	return err == nil && st.Mode == models.ModeCloud
+}
+
+// rejectInCloudMode 是所有会建任务的入口的第一道检查：一个任务按提交那一刻的模式执行，
+// 云端模式在本版本里不接受任何生成任务，所以在入队、冻结、查模型之前就拒绝，不写任何库。
+func (s *Service) rejectInCloudMode() error {
+	if s.cloudModeActive() {
+		return models.ErrCloudModeUnsupported
+	}
+	return nil
+}

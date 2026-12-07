@@ -223,6 +223,10 @@ var ErrTaskNotFound = errors.New("任务不存在")
 
 // Submit 校验并落任务，返回任务 id。
 func (s *Service) Submit(ctx context.Context, userID, projectID int64, nodeID, styleName, script string, durationSec int, model string, userTags []string) (int64, error) {
+	// 一个任务按提交那一刻的模式执行：云端模式在本版本里不接受剧本任务，入库之前就拒绝。
+	if s.cloudModeActive() {
+		return 0, userError(models.ErrCloudModeUnsupported.Error())
+	}
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return 0, userError("剧本内容不能为空")
@@ -334,7 +338,22 @@ func (s *Service) RunWorker(ctx context.Context) {
 	}
 }
 
+// cloudModeActive 报告当前是不是云端模式。设置没带模式来源（测试里的假设置）一律是自填；读模式出错按「不是云端」处理，
+// 随后解析上游时会再读一次并报同一个错。
+func (s *Service) cloudModeActive() bool {
+	src, ok := s.settings.(models.ModeSource)
+	if !ok {
+		return false
+	}
+	st, err := src.UpstreamMode()
+	return err == nil && st.Mode == models.ModeCloud
+}
+
 func (s *Service) claimAndRun(ctx context.Context) {
+	// 云端模式下不领取：排队的任务是按自填提交的，等切回自填再跑；领了又放回只会空转。
+	if s.cloudModeActive() {
+		return
+	}
 	cfg, err := s.LoadConfig()
 	if err != nil {
 		return
@@ -423,7 +442,12 @@ func (s *Service) execute(ctx context.Context, t *Task, cfg Config) {
 	case models.CustomUpstream:
 		baseDomain, sk = tg.BaseURL, tg.APIKey
 	case models.CloudUpstream:
-		fail(models.ErrCloudModeUnsupported.Error(), "云端模式，剧本生成暂未接入云端")
+		// 领取之后（竞态）才发现模式变成了云端：任务是按自填提交的，不判失败、不计这次尝试、不碰上游，放回 pending 等切回自填。
+		log.Printf("canvasscript: task=%d 云端模式，放回待执行等切回自填", t.ID)
+		_, _ = s.db.ExecContext(dbCtx, `
+			UPDATE canvas_script_tasks SET status='pending', owner_instance=NULL, heartbeat_at=NULL,
+			       attempts=MAX(attempts-1, 0)
+			WHERE id=? AND status='running'`, t.ID)
 		return
 	default:
 		fail("读取上游配置失败，请稍后重试", "未知的上游目标")

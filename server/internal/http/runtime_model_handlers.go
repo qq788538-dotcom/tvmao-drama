@@ -85,7 +85,11 @@ func (h *RuntimeModelHandler) Estimate(w nethttp.ResponseWriter, r *nethttp.Requ
 		ModelID string         `json:"modelId"`
 		Inputs  map[string]any `json:"inputs"`
 	}
-	_ = decodeJSON(r, &body) // 读不出来就按缺模型处理：custom 不看它，cloud 会拒绝
+	// 读不出来（含 inputs 类型不对）一律按缺模型处理：custom 不看请求体，cloud 返回 400，
+	// 不能保留解出一半的 modelId、拿缺省入参去报另一个价。
+	if err := decodeJSON(r, &body); err != nil {
+		body.ModelID, body.Inputs = "", nil
+	}
 	credits, err := c.Estimate(r.Context(), body.ModelID, body.Inputs)
 	if err != nil {
 		writeCloudError(w, err)
@@ -95,12 +99,12 @@ func (h *RuntimeModelHandler) Estimate(w nethttp.ResponseWriter, r *nethttp.Requ
 }
 
 // EstimateBatch POST /api/v1/models/estimate-batch → {total, items:[…]}（条数与请求一致）
+//
+// 自填模式与加上游模式之前逐字节一致：items 的每一项按任意对象读，不看字段类型，恒为 0。
+// 云端模式才逐项检查 modelId 是字符串、inputs 是对象，不合格的项按缺模型处理（400）。
 func (h *RuntimeModelHandler) EstimateBatch(w nethttp.ResponseWriter, r *nethttp.Request) {
 	var body struct {
-		Items []struct {
-			ModelID string         `json:"modelId"`
-			Inputs  map[string]any `json:"inputs"`
-		} `json:"items"`
+		Items []map[string]any `json:"items"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, nethttp.StatusBadRequest, "invalid body")
@@ -110,7 +114,7 @@ func (h *RuntimeModelHandler) EstimateBatch(w nethttp.ResponseWriter, r *nethttp
 	if c, ok := h.repo.(runtimeCatalog); ok {
 		req := make([]models.EstimateItem, len(body.Items))
 		for i, it := range body.Items {
-			req[i] = models.EstimateItem{ModelID: it.ModelID, Inputs: it.Inputs}
+			req[i] = estimateItemOf(it)
 		}
 		var err error
 		if items, err = c.EstimateBatch(r.Context(), req); err != nil {
@@ -123,6 +127,38 @@ func (h *RuntimeModelHandler) EstimateBatch(w nethttp.ResponseWriter, r *nethttp
 		total += v
 	}
 	writeJSON(w, nethttp.StatusOK, map[string]any{"total": total, "items": items})
+}
+
+// estimateItemOf 把一项请求读成 EstimateItem；类型不对的项变成缺模型的项（云端模式下被拒，自填模式不看）。
+func estimateItemOf(it map[string]any) models.EstimateItem {
+	id, ok := it["modelId"].(string)
+	if !ok {
+		return models.EstimateItem{}
+	}
+	var inputs map[string]any
+	if raw, present := it["inputs"]; present && raw != nil {
+		if inputs, ok = raw.(map[string]any); !ok {
+			return models.EstimateItem{}
+		}
+	}
+	return models.EstimateItem{ModelID: id, Inputs: inputs}
+}
+
+// writeCloudModeUnsupported 是云端模式下所有会建任务的入口的统一拒绝：409（当前模式与这个操作冲突，用户切回自填即可），
+// 响应里带那句能照着做的中文说明，前端和 CLI 直接显示。不是 5xx：不是服务故障。
+func writeCloudModeUnsupported(w nethttp.ResponseWriter) {
+	writeError(w, nethttp.StatusConflict, models.ErrCloudModeUnsupported.Error())
+}
+
+// cloudModeActive 报告设置仓库当前是不是云端模式。没带模式来源（单测、没接云端的装配）一律是自填；读模式出错按自填处理，
+// 之后各入口自己读配置时会报同一个错。
+func cloudModeActive(settings any) bool {
+	src, ok := settings.(models.ModeSource)
+	if !ok {
+		return false
+	}
+	st, err := src.UpstreamMode()
+	return err == nil && st.Mode == models.ModeCloud
 }
 
 // writeCloudError 把云端模式下估价的失败翻成给用户看的中文和状态码。

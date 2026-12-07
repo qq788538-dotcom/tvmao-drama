@@ -33,7 +33,9 @@ func (s *switchSettings) UpstreamMode() (models.ModeState, error) {
 
 type notFoundModels struct{}
 
-func (notFoundModels) GetByModelID(string) (*models.ModelConfig, error) { return nil, models.ErrNotFound }
+func (notFoundModels) GetByModelID(string) (*models.ModelConfig, error) {
+	return nil, models.ErrNotFound
+}
 
 func cloudTaskHarness(t *testing.T, m *models.ModelConfig, upstreamURL string) (*sql.DB, *Service, *switchSettings) {
 	t.Helper()

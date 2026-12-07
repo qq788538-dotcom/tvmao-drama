@@ -9,6 +9,7 @@ import (
 	neturl "net/url"
 	"strings"
 
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/seedance"
 )
 
@@ -163,6 +164,10 @@ func isLoopbackURL(raw string) bool {
 // pending 行再点一次校验即可覆盖。
 func (s *SeedanceService) Submit(ctx context.Context, userID int64, objectKey, assetType string) (*SeedanceAsset, error) {
 	if !s.client.Configured() {
+		// 云端模式下 Configured 是 false，但原因不是「没配置」：不能让用户去配置上游，要告诉他云端模式暂不支持。
+		if cm, ok := s.client.(interface{ CloudMode() bool }); ok && cm.CloudMode() {
+			return nil, models.ErrCloudModeUnsupported
+		}
 		return nil, ErrSeedanceDisabled
 	}
 	existing, err := s.repo.Get(objectKey)

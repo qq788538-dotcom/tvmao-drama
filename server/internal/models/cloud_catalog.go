@@ -82,6 +82,9 @@ type CatalogSnapshot struct {
 
 // ModelCatalog 按当前上游模式给出模型列表：custom 是本地模型表，cloud 是云端的模型列表（缓存 5 分钟）。
 // 它也满足各处对"模型列表"的窄接口（List、GetByModelID），所以网页的 /models 和 miaoju 的 /cli/models 自然一致。
+//
+// 云端请求都绑定发起时的身份快照（CloudIdentity，随 ctx 交给 CloudAPI）：缓存按它的键存取，
+// TOKEN_ 错误只清这个身份的缓存，迟到的旧身份结果和错误碰不到新身份的缓存。
 type ModelCatalog struct {
 	local LocalModels
 	mode  ModeSource
@@ -89,20 +92,29 @@ type ModelCatalog struct {
 	now   func() time.Time
 	ttl   time.Duration
 
-	mu    sync.Mutex
-	entry *catalogEntry // 只留一份：换账号、换云端、退出登录都会丢掉旧的
+	mu      sync.Mutex
+	entry   *catalogEntry // 只留一份：换账号、换云端、退出登录都会丢掉旧的
+	epoch   uint64        // 每次丢弃缓存加一：发请求之前的 epoch 变了，说明结果可能已作废，不写缓存
+	flights map[string]*catalogFlight
 }
 
 type catalogEntry struct {
 	key       string
 	models    []ModelConfig
-	fetchedAt time.Time
+	hasList   bool      // 成功取到过列表；false 表示只有一次失败记录（用于退避）
+	fetchedAt time.Time // 最近一次成功的时间
 	failedAt  time.Time // 最近一次取失败的时间；零值表示最近一次成功
+}
+
+// catalogFlight 合并同一个身份的并发取目录：只有一个请求真的打云端，其余等它的结果。
+type catalogFlight struct {
+	done chan struct{}
+	snap CatalogSnapshot
 }
 
 // NewModelCatalog 造一个模型目录。cloud 可以为 nil（没接云端时 cloud 模式不会出现）。
 func NewModelCatalog(local LocalModels, mode ModeSource, cloud CloudAPI) *ModelCatalog {
-	return &ModelCatalog{local: local, mode: mode, cloud: cloud, now: time.Now, ttl: CatalogTTL}
+	return &ModelCatalog{local: local, mode: mode, cloud: cloud, now: time.Now, ttl: CatalogTTL, flights: map[string]*catalogFlight{}}
 }
 
 // Snapshot 返回当前模式下的模型列表和状态。err 只表示读模式或本地模型表失败；云端取不到不是错误，体现在 Stale 和 Notice 里。
@@ -111,6 +123,10 @@ func (c *ModelCatalog) Snapshot(ctx context.Context) (CatalogSnapshot, error) {
 	if err != nil {
 		return CatalogSnapshot{}, err
 	}
+	return c.snapshotFor(ctx, st)
+}
+
+func (c *ModelCatalog) snapshotFor(ctx context.Context, st ModeState) (CatalogSnapshot, error) {
 	if st.Mode != ModeCloud {
 		list, err := c.local.List(true)
 		if err != nil {
@@ -118,63 +134,128 @@ func (c *ModelCatalog) Snapshot(ctx context.Context) (CatalogSnapshot, error) {
 		}
 		return CatalogSnapshot{Mode: ModeCustom, Models: list, CloudMissing: st.CloudMissing}, nil
 	}
-	snap := CatalogSnapshot{Mode: ModeCloud, SignedIn: st.CloudSignedIn}
+	base := CatalogSnapshot{Mode: ModeCloud, SignedIn: st.CloudSignedIn}
 	if !st.CloudSignedIn || c.cloud == nil {
-		c.drop()
-		snap.SignedIn = false
-		snap.Notice = noticeSignIn
-		return snap, nil
+		c.mu.Lock()
+		c.dropLocked("")
+		c.mu.Unlock()
+		base.SignedIn = false
+		base.Notice = noticeSignIn
+		return base, nil
 	}
-	key := st.CloudUserID + "\x00" + st.CloudOrigin
-	now := c.now()
+	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin}
+	key := id.key()
 
 	c.mu.Lock()
-	e := c.entry
-	if e != nil && e.key != key {
-		c.entry, e = nil, nil
+	if c.entry != nil && c.entry.key != key {
+		c.dropLocked("")
 	}
-	if e != nil {
-		switch {
-		case e.failedAt.IsZero() && now.Sub(e.fetchedAt) < c.ttl:
-			snap.Models = cloneModels(e.models)
-			c.mu.Unlock()
-			return snap, nil
-		case !e.failedAt.IsZero() && now.Sub(e.failedAt) < catalogRetryAfter:
-			snap.Models, snap.Stale, snap.Notice = cloneModels(e.models), true, noticeStale
-			c.mu.Unlock()
-			return snap, nil
+	if snap, ok := c.cachedLocked(base); ok {
+		c.mu.Unlock()
+		return snap, nil
+	}
+	if f := c.flights[key]; f != nil {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return cloneSnapshot(f.snap), nil
+		case <-ctx.Done():
+			return CatalogSnapshot{}, ctx.Err()
 		}
 	}
+	f := &catalogFlight{done: make(chan struct{})}
+	c.flights[key] = f
+	epoch := c.epoch
 	c.mu.Unlock()
 
-	fctx, cancel := context.WithTimeout(ctx, catalogFetchTimeout)
+	// 取云端目录的请求不跟着某一个调用方的取消走：它的结果要给所有在等的调用方。
+	fctx, cancel := context.WithTimeout(WithCloudIdentity(context.WithoutCancel(ctx), id), catalogFetchTimeout)
 	list, ferr := c.cloud.Models(fctx)
 	cancel()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	snap := c.finishFetchLocked(base, key, epoch, list, ferr)
+	f.snap = snap
+	delete(c.flights, key)
+	c.mu.Unlock()
+	close(f.done)
+	return cloneSnapshot(snap), nil
+}
+
+// cachedLocked：缓存能直接回答时给出快照。新鲜的列表直接给；刚失败过（退避期内）的给上次的列表带过期标记，
+// 从没取到过列表的给「暂时连不上」，都不再打云端。
+func (c *ModelCatalog) cachedLocked(base CatalogSnapshot) (CatalogSnapshot, bool) {
+	e := c.entry
+	if e == nil {
+		return base, false
+	}
+	now := c.now()
+	switch {
+	case e.failedAt.IsZero() && e.hasList && now.Sub(e.fetchedAt) < c.ttl:
+		base.Models = cloneModels(e.models)
+		return base, true
+	case !e.failedAt.IsZero() && now.Sub(e.failedAt) < catalogRetryAfter:
+		if e.hasList {
+			base.Models, base.Stale, base.Notice = cloneModels(e.models), true, noticeStale
+		} else {
+			base.Notice = noticeUnavailable
+		}
+		return base, true
+	}
+	return base, false
+}
+
+// finishFetchLocked 把一次云端取目录的结果记进缓存并给出快照。epoch 是发请求之前读的：
+// 期间缓存被丢过（退出、换号、TOKEN_ 错误），这次的成功或失败就不写缓存了。
+func (c *ModelCatalog) finishFetchLocked(base CatalogSnapshot, key string, epoch uint64, list []cloud.Model, ferr error) CatalogSnapshot {
+	now := c.now()
+	fresh := c.epoch == epoch
 	switch {
 	case ferr == nil:
 		models := cloudModelsToConfigs(list)
-		c.entry = &catalogEntry{key: key, models: models, fetchedAt: now}
-		snap.Models = cloneModels(models)
+		if fresh {
+			c.entry = &catalogEntry{key: key, models: models, hasList: true, fetchedAt: now}
+		}
+		base.Models = cloneModels(models)
 	case cloud.IsAuthError(ferr):
-		c.entry = nil
-		snap.SignedIn = false
-		snap.Notice = noticeTokenGone
-	case c.entry != nil && c.entry.key == key:
-		c.entry.failedAt = now
-		snap.Models, snap.Stale, snap.Notice = cloneModels(c.entry.models), true, noticeStale
+		// 只清发请求时那个身份的缓存：账号 A 迟到的鉴权错误不能清掉刚缓存的账号 B 的目录。
+		c.dropLocked(key)
+		base.SignedIn = false
+		base.Notice = noticeTokenGone
+	case errors.Is(ferr, ErrCloudIdentityChanged):
+		// 请求没发出去（账号换了）：不缓存、不退避，下一次按新身份再取。
+		base.Notice = noticeUnavailable
 	default:
-		snap.Notice = noticeUnavailable
+		if fresh {
+			if c.entry == nil || c.entry.key != key {
+				c.entry = &catalogEntry{key: key}
+			}
+			c.entry.failedAt = now
+		}
+		if e := c.entry; e != nil && e.key == key && e.hasList {
+			base.Models, base.Stale, base.Notice = cloneModels(e.models), true, noticeStale
+		} else {
+			base.Notice = noticeUnavailable
+		}
 	}
-	return snap, nil
+	return base
 }
 
-func (c *ModelCatalog) drop() {
-	c.mu.Lock()
+// dropLocked 丢掉缓存并让在途请求的结果作废。key 非空时只丢这个身份的（别的身份的缓存不动）。
+func (c *ModelCatalog) dropLocked(key string) {
+	if c.entry == nil {
+		return
+	}
+	if key != "" && c.entry.key != key {
+		return
+	}
 	c.entry = nil
-	c.mu.Unlock()
+	c.epoch++
+}
+
+func cloneSnapshot(s CatalogSnapshot) CatalogSnapshot {
+	s.Models = cloneModels(s.Models)
+	return s
 }
 
 // List 满足 runtimeModelLister 和 CLI 的模型接口：当前模式下的模型列表。云端模式下的状态说明看 Snapshot。
@@ -187,13 +268,18 @@ func (c *ModelCatalog) List(onlyVisible bool) ([]ModelConfig, error) {
 }
 
 // GetByModelID 在当前模式的列表里按 model_id 找；找不到返回 ErrNotFound。
+// 自填模式只读本地那一行，不为了知道模式去列出整张表。
 func (c *ModelCatalog) GetByModelID(modelID string) (*ModelConfig, error) {
-	snap, err := c.Snapshot(context.Background())
+	st, err := c.mode.UpstreamMode()
 	if err != nil {
 		return nil, err
 	}
-	if snap.Mode != ModeCloud {
+	if st.Mode != ModeCloud {
 		return c.local.GetByModelID(modelID)
+	}
+	snap, err := c.snapshotFor(context.Background(), st)
+	if err != nil {
+		return nil, err
 	}
 	for i := range snap.Models {
 		if snap.Models[i].ModelID == modelID {
@@ -204,7 +290,7 @@ func (c *ModelCatalog) GetByModelID(modelID string) (*ModelConfig, error) {
 }
 
 // Estimate 估算一次生成要冻结的积分。custom 模式恒为 0（自填网关不经云端计费，不发请求）；
-// cloud 模式转给云端，返回云端给的积分数。云端的错误原样返回，由调用方分类。
+// cloud 模式转给云端，返回云端给的积分数。云端的错误原样返回，由调用方分类；TOKEN_ 错误同时丢掉该身份的目录缓存。
 func (c *ModelCatalog) Estimate(ctx context.Context, modelID string, inputs map[string]any) (int64, error) {
 	st, err := c.mode.UpstreamMode()
 	if err != nil {
@@ -219,10 +305,16 @@ func (c *ModelCatalog) Estimate(ctx context.Context, modelID string, inputs map[
 	if modelID == "" {
 		return 0, ErrEstimateModelRequired
 	}
-	ectx, cancel := context.WithTimeout(ctx, estimateTimeout)
+	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin}
+	ectx, cancel := context.WithTimeout(WithCloudIdentity(ctx, id), estimateTimeout)
 	defer cancel()
 	est, err := c.cloud.Estimate(ectx, cloud.EstimateRequest{ModelID: modelID, Inputs: inputs})
 	if err != nil {
+		if cloud.IsAuthError(err) {
+			c.mu.Lock()
+			c.dropLocked(id.key())
+			c.mu.Unlock()
+		}
 		return 0, err
 	}
 	return est.Credits, nil
@@ -272,6 +364,9 @@ func cloudModelsToConfigs(in []cloud.Model) []ModelConfig {
 	seenModel := map[string]bool{}
 	seenID := map[int64]bool{}
 	for _, cm := range in {
+		if len(out) >= maxCloudModels {
+			break
+		}
 		if cm.ModelID == "" || seenModel[cm.ModelID] || !validCloudModelType(cm.Type) {
 			continue
 		}
@@ -290,7 +385,9 @@ func cloudModelsToConfigs(in []cloud.Model) []ModelConfig {
 			Enabled: true, SortOrder: len(out),
 			RequestTemplate:  json.RawMessage(`{}`),
 			BillingConfigRaw: json.RawMessage(`{}`),
-			UISchema:         sanitizeUISchema(cm.UISchema),
+		}
+		if len(cm.UISchema) <= maxCloudUISchemaBytes {
+			m.UISchema = sanitizeUISchema(cm.UISchema)
 		}
 		if limits := sanitizeInputLimits(cm.InputLimits); limits != nil {
 			m.GenControlRaw = limits

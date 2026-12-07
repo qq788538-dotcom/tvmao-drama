@@ -4,10 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"strings"
 )
 
-// SettingUpstreamMode 是上游模式所在的 settings key。只有用户显式选过才有值；没有值时按 DecideMode 推断，推断结果不落库。
+// SettingUpstreamMode 是上游模式所在的 settings key。没有值时按 DecideMode 推断一次并立即落库成显式值（见 modeSource.initialize），此后只有用户显式切换才会改它。
 const SettingUpstreamMode = "upstream_mode"
 
 // UpstreamMode 是上游模式：生成、对话等调用走云端，还是走用户自填的网关。
@@ -112,17 +113,11 @@ func (s modeSource) UpstreamMode() (ModeState, error) {
 		return ModeState{}, err
 	}
 	facts := ModeFacts{Stored: stored, CloudConfigured: s.cloud != nil && s.cloud.Configured()}
-	// 只在推断分支才需要知道有没有填过 Key；显式选过就不读。
-	if _, explicit := ParseUpstreamMode(stored); !explicit {
-		key, err := s.settings.Get(SettingUpstreamAPIKey)
-		if err != nil {
+	// 没配云端时模式只可能是 custom：不推断、不落库、不探测 Key（解析上游的热路径上不多一个查询）。
+	// 显式选过也不读 Key。只有「没选过且配了云端」才需要推断，推断结果当场落成显式值。
+	if _, explicit := ParseUpstreamMode(stored); !explicit && facts.CloudConfigured {
+		if facts, err = s.initialize(facts); err != nil {
 			return ModeState{}, err
-		}
-		facts.HasOwnKey = strings.TrimSpace(key) != ""
-		if !facts.HasOwnKey && s.own != nil {
-			if facts.HasOwnKey, err = s.own(); err != nil {
-				return ModeState{}, err
-			}
 		}
 	}
 	st := ModeState{ModeDecision: DecideMode(facts), CloudConfigured: facts.CloudConfigured}
@@ -132,6 +127,34 @@ func (s modeSource) UpstreamMode() (ModeState, error) {
 		}
 	}
 	return st, nil
+}
+
+// initialize 是模式的一次性初始化：按已填 Key 的事实推断一次，立即写成显式值。此后只有用户显式切换才能改它，
+// 清 Key、清模型独立上游、以后新增的任何写入口都不会再把模式推断成 cloud。
+// 落库是原子的「没有才写」，以落库后读到的值为准（推断到落库之间用户刚好选了，以用户的为准）。
+// 落库失败返回错误，不会落到 cloud。设置仓库不支持落库（测试里的假设置）时只推断、不落库。
+func (s modeSource) initialize(facts ModeFacts) (ModeFacts, error) {
+	key, err := s.settings.Get(SettingUpstreamAPIKey)
+	if err != nil {
+		return facts, err
+	}
+	facts.HasOwnKey = strings.TrimSpace(key) != ""
+	if !facts.HasOwnKey && s.own != nil {
+		if facts.HasOwnKey, err = s.own(); err != nil {
+			return facts, err
+		}
+	}
+	pinner, ok := s.settings.(ModePinner)
+	if !ok {
+		return facts, nil
+	}
+	if err := pinner.PinUpstreamModeIfUnset(DecideMode(facts).Mode); err != nil {
+		return facts, err
+	}
+	if facts.Stored, err = s.settings.Get(SettingUpstreamMode); err != nil {
+		return facts, err
+	}
+	return facts, nil
 }
 
 // ErrCloudModeUnsupported 是云端模式下尚未接入云端的调用点返回的错误：不发任何网络请求。
@@ -157,6 +180,22 @@ type CustomUpstream struct {
 // UserID 是云端用户 ID（不透明字符串），未登录时为空。
 type CloudUpstream struct {
 	UserID string
+}
+
+// String 和 GoString 把 API Key 遮住：%v、%+v、%#v 打印（日志、错误、测试失败信息）都不会带出明文。
+func (t CustomUpstream) String() string {
+	return "CustomUpstream{BaseURL:" + t.BaseURL + " APIKey:" + redactedKey(t.APIKey) + "}"
+}
+
+func (t CustomUpstream) GoString() string {
+	return "models.CustomUpstream{BaseURL:" + strconv.Quote(t.BaseURL) + ", APIKey:" + strconv.Quote(redactedKey(t.APIKey)) + "}"
+}
+
+func redactedKey(k string) string {
+	if k == "" {
+		return "<empty>"
+	}
+	return "<redacted>"
 }
 
 func (CustomUpstream) upstreamTarget() {}

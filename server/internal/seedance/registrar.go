@@ -79,6 +79,12 @@ func (r *Registrar) resolve() (*models.ModelConfig, string, string, error) {
 	}
 }
 
+// CloudMode 报告合规校验当前不可用是因为处于云端模式（而不是没配置）。
+func (r *Registrar) CloudMode() bool {
+	_, _, _, err := r.resolve()
+	return errors.Is(err, models.ErrCloudModeUnsupported)
+}
+
 func (r *Registrar) Configured() bool {
 	_, _, _, err := r.resolve()
 	return err == nil
