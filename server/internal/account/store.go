@@ -41,33 +41,28 @@ func (s *SQLStore) Delete(key string) error {
 	return err
 }
 
-// record 是 cloud_session 的存储格式：一个带 kind 标签的 JSON 对象，各 kind 只用自己的字段。
+// record 是 cloud_session 的存储格式：一个带 kind 标签的 JSON 对象。只有已登录的会话会落库：
 //
-//	{"kind":"pending","state":"…","codeVerifier":"…","createdAt":"RFC3339"}
-//	{"kind":"signedIn","accessToken":"…","expiresAt":"RFC3339","userId":"…","email":"…"}
+//	{"kind":"signedIn","accessToken":"…","expiresAt":"RFC3339","userId":"…","email":"…","origin":"https://host"}
 //
-// signedOut 不存（键不存在）。
+// signedOut 不存（键不存在）。pending 也不存：sidecar 每次启动端口都是新的，旧的回调地址已经失效，
+// 重启后恢复登录中只会卡在「登录中」。origin 是签发令牌的云端地址，没有这个字段的旧记录视为作废。
 type record struct {
-	Kind         Kind       `json:"kind"`
-	State        string     `json:"state,omitempty"`
-	CodeVerifier string     `json:"codeVerifier,omitempty"`
-	CreatedAt    *time.Time `json:"createdAt,omitempty"`
-	AccessToken  string     `json:"accessToken,omitempty"`
-	ExpiresAt    *time.Time `json:"expiresAt,omitempty"`
-	UserID       string     `json:"userId,omitempty"`
-	Email        string     `json:"email,omitempty"`
+	Kind        Kind       `json:"kind"`
+	AccessToken string     `json:"accessToken,omitempty"`
+	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+	UserID      string     `json:"userId,omitempty"`
+	Email       string     `json:"email,omitempty"`
+	Origin      string     `json:"origin,omitempty"`
 }
 
-// encode 把状态编成存储值；SignedOut 返回空串，表示不存。
+// encode 把状态编成存储值；SignedOut 和 Pending 返回空串，表示不存。
 func encode(s State) (string, error) {
 	var r record
 	switch v := s.(type) {
-	case Pending:
-		t := v.CreatedAt.UTC()
-		r = record{Kind: KindPending, State: v.State, CodeVerifier: v.CodeVerifier, CreatedAt: &t}
 	case SignedIn:
 		t := v.ExpiresAt.UTC()
-		r = record{Kind: KindSignedIn, AccessToken: v.AccessToken, ExpiresAt: &t, UserID: v.UserID, Email: v.Email}
+		r = record{Kind: KindSignedIn, AccessToken: v.AccessToken, ExpiresAt: &t, UserID: v.UserID, Email: v.Email, Origin: v.Origin}
 	default:
 		return "", nil
 	}
@@ -86,15 +81,12 @@ func decode(raw string) (State, error) {
 	}
 	switch r.Kind {
 	case KindPending:
-		if r.State == "" || r.CodeVerifier == "" || r.CreatedAt == nil {
-			return nil, errors.New("pending 会话缺字段")
-		}
-		return Pending{State: r.State, CodeVerifier: r.CodeVerifier, CreatedAt: *r.CreatedAt}, nil
+		return nil, errors.New("旧版本落库的登录中记录，回调地址已失效")
 	case KindSignedIn:
 		if r.AccessToken == "" || r.ExpiresAt == nil || r.UserID == "" {
 			return nil, errors.New("signedIn 会话缺字段")
 		}
-		return SignedIn{AccessToken: r.AccessToken, ExpiresAt: *r.ExpiresAt, UserID: r.UserID, Email: r.Email}, nil
+		return SignedIn{AccessToken: r.AccessToken, ExpiresAt: *r.ExpiresAt, UserID: r.UserID, Email: r.Email, Origin: r.Origin}, nil
 	}
 	return nil, errors.New("未知的会话类型")
 }

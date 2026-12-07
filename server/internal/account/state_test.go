@@ -10,12 +10,14 @@ import (
 
 var t0 = time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
 
+const testOrigin = "http://cloud.test"
+
 func pend(state string, age time.Duration) Pending {
 	return Pending{State: state, CodeVerifier: "verifier-" + state, CreatedAt: t0.Add(-age)}
 }
 
 func signedIn(token string, ttl time.Duration) SignedIn {
-	return SignedIn{AccessToken: token, ExpiresAt: t0.Add(ttl), UserID: "1001", Email: "user@example.test"}
+	return SignedIn{AccessToken: token, ExpiresAt: t0.Add(ttl), UserID: "1001", Email: "user@example.test", Origin: testOrigin}
 }
 
 // TestTransitionTable 把 Transition 文档里的转移表逐格测一遍：当前状态 × 事件，结果状态与拒绝原因都对。

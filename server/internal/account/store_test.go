@@ -10,7 +10,6 @@ import (
 
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	for _, st := range []State{
-		pend("S", time.Minute),
 		signedIn("T", time.Hour),
 	} {
 		raw, err := encode(st)
@@ -24,17 +23,9 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		if got.Kind() != st.Kind() {
 			t.Fatalf("kind = %s, want %s", got.Kind(), st.Kind())
 		}
-		switch w := st.(type) {
-		case Pending:
-			g := got.(Pending)
-			if g.State != w.State || g.CodeVerifier != w.CodeVerifier || !g.CreatedAt.Equal(w.CreatedAt) {
-				t.Fatalf("pending = %v", g)
-			}
-		case SignedIn:
-			g := got.(SignedIn)
-			if g.AccessToken != w.AccessToken || !g.ExpiresAt.Equal(w.ExpiresAt) || g.UserID != w.UserID || g.Email != w.Email {
-				t.Fatalf("signedIn = %v", g)
-			}
+		w, g := st.(SignedIn), got.(SignedIn)
+		if g.AccessToken != w.AccessToken || !g.ExpiresAt.Equal(w.ExpiresAt) || g.UserID != w.UserID || g.Email != w.Email || g.Origin != w.Origin {
+			t.Fatalf("signedIn = %v", g)
 		}
 	}
 	if raw, _ := encode(SignedOut{}); raw != "" {
@@ -51,7 +42,8 @@ func TestDecodeRejectsBadRecords(t *testing.T) {
 		`{"kind":"mystery"}`,
 		`{"kind":"signedIn","accessToken":"tok"}`,
 		`{"kind":"signedIn","accessToken":"tok","expiresAt":"2026-12-07T08:00:00Z"}`,
-		`{"kind":"pending","state":"s"}`,
+		`{"kind":"pending","state":"s","codeVerifier":"v","createdAt":"2026-12-06T08:00:00Z"}`, // 旧版本落库的登录中
+
 	} {
 		_, err := decode(raw)
 		if err == nil {
@@ -69,6 +61,7 @@ func TestSQLStoreSurvivesRestart(t *testing.T) {
 	now := func() time.Time { return t0 }
 
 	svc := New(store, 5000, now)
+	svc.SetOrigin(testOrigin)
 	if _, err := svc.apply(LoginStarted{"S", "V"}); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +70,7 @@ func TestSQLStoreSurvivesRestart(t *testing.T) {
 	}
 
 	again := New(NewSQLStore(conn), 5000, now)
+	again.SetOrigin(testOrigin)
 	si, ok := again.current().(SignedIn)
 	if !ok || si.AccessToken != "TOK" || si.Email != "user@example.test" {
 		t.Fatalf("重启后应仍是已登录，得到 %v", again.current())
@@ -88,7 +82,9 @@ func TestSQLStoreSurvivesRestart(t *testing.T) {
 	if v, _ := store.Get(SessionKey); v != "" {
 		t.Fatalf("退出后会话应被删除，还剩 %d 字节", len(v))
 	}
-	if New(NewSQLStore(conn), 5000, now).current().Kind() != KindSignedOut {
+	third := New(NewSQLStore(conn), 5000, now)
+	third.SetOrigin(testOrigin)
+	if third.current().Kind() != KindSignedOut {
 		t.Fatal("退出后重启应是未登录")
 	}
 }

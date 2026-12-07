@@ -5,11 +5,18 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/cloud"
@@ -20,6 +27,9 @@ const CallbackPath = "/api/v1/account/login/callback"
 
 // meTimeout 是账号接口现取余额的时限，云端慢时不让设置页卡住。
 const meTimeout = 5 * time.Second
+
+// probeTimeout 是发起登录前探测云端是否可达的时限。
+const probeTimeout = 2500 * time.Millisecond
 
 // Cloud 是账号服务用到的云端接口，*cloud.Client 满足它。
 type Cloud interface {
@@ -35,6 +45,10 @@ type Service struct {
 	port  int
 	now   func() time.Time
 	cloud Cloud
+	// origin 是当前配置的云端地址（规范化后），未配置为空。已登录的会话只在它与签发地址一致时有效。
+	origin string
+	// probe 在发起登录前探测云端是否可达；nil 表示不探测（单测）。
+	probe func(ctx context.Context) error
 
 	// callbackMu 让回调从校验到落盘串行，同一个 state 不会被两个并发回调同时换令牌。
 	// 它不保护状态，也不挡别的接口。
@@ -44,10 +58,13 @@ type Service struct {
 	state  State
 	stored string // 已落盘的编码，没变就不写库
 	notice string // 最近一次回到未登录的原因（给设置页显示），不落盘，不含令牌
+
+	dropFailLogged bool // 作废会话但落库失败的日志只记一次，免得轮询刷屏
 }
 
 // New 构造服务并读出已存的会话。port 是 sidecar 的监听端口，用来拼回调地址。
-// 读库失败或记录损坏时按未登录处理，只记原因（不记记录内容）。云端接口用 SetCloud 在开始服务前接入。
+// 读库失败、记录损坏或是旧版本留下的记录时按未登录处理，只记原因（不记记录内容），库里的残留在第一次读状态时删掉。
+// 云端接口和云端地址用 SetCloud、SetOrigin 在开始服务前接入。
 func New(store Store, port int, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
@@ -60,28 +77,54 @@ func New(store Store, port int, now func() time.Time) *Service {
 	}
 	st, err := decode(raw)
 	if err != nil {
-		log.Printf("云端会话记录损坏，按未登录处理: %v", err)
+		log.Printf("云端会话记录不可用，按未登录处理并清掉: %v", err)
+		s.stored = raw // 与未登录的编码（空）不同，第一次读状态时会把残留删掉
 		return s
 	}
 	s.state, s.stored = st, raw
 	return s
 }
 
+// NormalizeOrigin 把云端地址规范成 scheme://host[:port]（小写、无末尾斜杠），不合法返回空串。
+func NormalizeOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
 // Wire 用 sidecar 的数据库、监听端口和环境变量 MIAOJU_CLOUD_ORIGIN 构造生产用的服务。
 // 云端地址不合法时只记日志并按未配置处理，应用其余功能照常。
 func Wire(conn *sql.DB, port int) *Service {
 	s := New(NewSQLStore(conn), port, nil)
-	c, err := cloud.NewClient(cloud.Options{Origin: cloud.OriginFromEnv(), Token: s.Token})
+	origin := cloud.OriginFromEnv()
+	c, err := cloud.NewClient(cloud.Options{Origin: origin, Token: s.Token})
 	if err != nil {
 		log.Printf("云端地址不可用，按未配置处理: %v", err)
+		origin = ""
 		c, _ = cloud.NewClient(cloud.Options{Token: s.Token})
 	}
 	s.SetCloud(c)
+	s.SetOrigin(NormalizeOrigin(origin))
+	if s.origin != "" {
+		s.probe = httpProbe(s.origin)
+	}
 	return s
 }
 
 // SetCloud 接入云端接口。只在开始服务前调用。
 func (s *Service) SetCloud(c Cloud) { s.cloud = c }
+
+// SetOrigin 告诉服务当前配置的云端地址，并立刻清掉不属于这个地址的已存会话（含旧格式、未配置时的会话）。
+// 只在开始服务前调用。
+func (s *Service) SetOrigin(origin string) {
+	s.origin = NormalizeOrigin(origin)
+	s.current()
+}
+
+// SetProbe 设置发起登录前的可达性探测；nil 表示不探测。只在开始服务前调用。
+func (s *Service) SetProbe(p func(ctx context.Context) error) { s.probe = p }
 
 // Cloud 返回云端接口，给后面要访问云端的功能（模型、生成）共用同一个出口。
 func (s *Service) Cloud() Cloud { return s.cloud }
@@ -103,12 +146,28 @@ func (s *Service) Token(context.Context) (string, error) {
 	return "", cloud.ErrNoToken
 }
 
+// foreignLocked 判断已登录的会话是不是别的云端（或旧格式、未配置云端时）签发的：
+// 这种会话的令牌绝不能交出去，也不能展示。
+func (s *Service) foreignLocked(st State) bool {
+	si, ok := st.(SignedIn)
+	if !ok {
+		return false
+	}
+	return s.origin == "" || si.Origin == "" || NormalizeOrigin(si.Origin) != s.origin
+}
+
 // apply 应用一个事件：先算转移，再落盘，落盘成功才更新内存。落盘失败时状态不变并返回错误。
 // 转移被拒绝时（err 来自 Transition）仍会落实 Transition 返回的状态（例如过期的 Pending 作废）。
+// 例外是转到未登录：落盘（删库）失败时内存里照样转为未登录，令牌不再交出；库里的残留下次启动时
+// 会按云端地址和过期规则再清一次，下一次 apply 也会重试删除。
 func (s *Service) apply(ev Event) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.state
+	if s.foreignLocked(prev) {
+		prev = SignedOut{}
+		s.notice = "云端地址已变更或登录记录已过时，请重新登录"
+	}
 	next, rejected := Transition(prev, ev, s.now())
 	enc, err := encode(next)
 	if err != nil {
@@ -121,9 +180,23 @@ func (s *Service) apply(ev Event) (State, error) {
 			err = s.store.Set(SessionKey, enc)
 		}
 		if err != nil {
-			return prev, fmt.Errorf("保存会话失败: %w", err)
+			if next.Kind() != KindSignedOut {
+				s.state = prev
+				return prev, fmt.Errorf("保存会话失败: %w", err)
+			}
+			if !s.dropFailLogged {
+				s.dropFailLogged = true
+				log.Printf("会话已在内存中作废，但从库里删除失败（下次启动会再清）: %v", err)
+			}
+			s.state = next
+			s.noteLocked(prev, next, ev)
+			if rejected == nil {
+				rejected = fmt.Errorf("保存会话失败: %w", err)
+			}
+			return next, rejected
 		}
 		s.stored = enc
+		s.dropFailLogged = false
 	}
 	s.state = next
 	s.noteLocked(prev, next, ev)
@@ -172,10 +245,20 @@ type LoginStart struct {
 }
 
 // StartLogin 生成一次性 state 和 PKCE verifier，记为 Pending，返回云端登录地址。
-// 未配置云端返回 cloud.ErrNotConfigured，已登录返回 ErrAlreadySignedIn。
-func (s *Service) StartLogin() (LoginStart, error) {
+// 未配置云端返回 cloud.ErrNotConfigured，已登录返回 ErrAlreadySignedIn，云端连不上返回 ErrCloudDown
+// （此时不进入 Pending，免得用户对着浏览器的连接错误页干等）。
+func (s *Service) StartLogin(ctx context.Context) (LoginStart, error) {
 	if !s.Configured() {
 		return LoginStart{}, cloud.ErrNotConfigured
+	}
+	if _, signedIn := s.current().(SignedIn); signedIn {
+		return LoginStart{}, ErrAlreadySignedIn
+	}
+	if s.probe != nil {
+		if err := s.probe(ctx); err != nil {
+			log.Printf("发起登录前探测云端失败: %s", describeProbeError(err))
+			return LoginStart{}, ErrCloudDown
+		}
 	}
 	state, err := randomToken()
 	if err != nil {
@@ -190,8 +273,6 @@ func (s *Service) StartLogin() (LoginStart, error) {
 	if err != nil {
 		return LoginStart{}, err
 	}
-	// 先过期一次，免得把已过期的登录当成「已登录」挡住
-	s.current()
 	next, err := s.apply(LoginStarted{State: state, CodeVerifier: verifier})
 	if err != nil {
 		return LoginStart{}, err
@@ -209,6 +290,8 @@ var (
 	ErrCodeRejected = errors.New("授权码无效或已使用")
 	// ErrAudienceDenied 账号类型不允许登录桌面端。
 	ErrAudienceDenied = errors.New("该账号不能登录桌面端")
+	// ErrCloudDown 发起登录前探测不到云端。
+	ErrCloudDown = errors.New("连不上云端，请稍后再试")
 	// ErrBadSession 云端的换令牌响应不可用（state 不一致、令牌已过期、缺用户 ID）。
 	ErrBadSession = errors.New("云端返回的登录结果不可用")
 )
@@ -234,11 +317,11 @@ func (s *Service) CompleteLogin(ctx context.Context, code, state string) error {
 	})
 	if err != nil {
 		reason := classifyExchangeError(err)
-		log.Printf("云端登录失败: %s（%s）", reason.Error(), errorCode(err))
+		log.Printf("云端登录失败: %s（%s）", reason.Error(), describeCloudError(err))
 		s.failCallback(state, reason)
 		return reason
 	}
-	si := SignedIn{AccessToken: sess.AccessToken, ExpiresAt: sess.ExpiresAt, UserID: sess.User.ID, Email: sess.User.Email}
+	si := SignedIn{AccessToken: sess.AccessToken, ExpiresAt: sess.ExpiresAt, UserID: sess.User.ID, Email: sess.User.Email, Origin: s.origin}
 	if si.UserID == "" || !s.now().Before(si.ExpiresAt) {
 		log.Printf("云端登录失败: %s", ErrBadSession.Error())
 		s.failCallback(state, ErrBadSession)
@@ -299,13 +382,59 @@ func classifyExchangeError(err error) error {
 	return ErrCloudUnreachable
 }
 
-// errorCode 给日志用：云端错误码（契约保证只含大写字母数字下划线），或「网络」。
-func errorCode(err error) string {
+// describeCloudError 给日志用：说清是云端返回了错误码、网络不可达或超时，还是云端回了非预期的响应。
+// 只输出固定类别和云端错误码（契约保证只含大写字母数字下划线），不回显错误原文（里面可能有令牌或云端回显）。
+func describeCloudError(err error) string {
 	var ae *cloud.APIError
-	if errors.As(err, &ae) {
-		return ae.Code
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	var ne net.Error
+	switch {
+	case errors.As(err, &ae):
+		return fmt.Sprintf("云端返回错误 %s（HTTP %d）", ae.Code, ae.Status)
+	case errors.Is(err, cloud.ErrUnexpectedRedirect):
+		return "云端返回了非预期的重定向"
+	case errors.Is(err, cloud.ErrStateMismatch):
+		return "云端返回的 state 与请求的不一致"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "网络超时，云端没有在时限内响应"
+	case errors.As(err, &ne), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET):
+		return "网络不可达，没能连上云端"
+	case errors.As(err, &syn), errors.As(err, &typ):
+		return "云端返回了非预期的响应（不是约定的 JSON）"
+	case strings.HasPrefix(err.Error(), "请求云端失败"), strings.HasPrefix(err.Error(), "请求云端超时"):
+		return "网络不可达，没能连上云端"
 	}
-	return "非云端错误"
+	return "云端返回了非预期的响应"
+}
+
+func describeProbeError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "网络超时，云端没有在时限内响应"
+	}
+	return "网络不可达，没能连上云端"
+}
+
+// httpProbe 探测云端是否可达：对云端地址发一个不带令牌、不跟随重定向的 GET，收到任何 HTTP 响应都算可达。
+func httpProbe(origin string) func(ctx context.Context) error {
+	hc := &http.Client{
+		Timeout:       probeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return resp.Body.Close()
+	}
 }
 
 // Logout 退出：删掉会话。云端没有退出接口，令牌在云端到期前仍有效，所以只能是本地删除。
@@ -329,38 +458,54 @@ type View struct {
 	Notice string
 }
 
-// View 返回当前账号视图。已登录时现取余额：云端报 TOKEN_ 错误就转为未登录，
-// 云端不可达、超时、报别的错只让余额暂不可用，保持已登录。
-func (s *Service) View(ctx context.Context) View {
-	v := View{Configured: s.Configured()}
-	switch cur := s.current().(type) {
+// viewOf 按给定状态组出视图（不含余额）。未配置云端时一律是未登录的样子，不带提示。
+func (s *Service) viewOf(cur State) View {
+	if !s.Configured() {
+		return View{Status: KindSignedOut}
+	}
+	v := View{Configured: true}
+	switch c := cur.(type) {
 	case SignedIn:
-		v.Status, v.UserID, v.Email, v.ExpiresAt = KindSignedIn, cur.UserID, cur.Email, cur.ExpiresAt
-		if v.Configured {
-			mctx, cancel := context.WithTimeout(ctx, meTimeout)
-			me, err := s.cloud.Me(mctx)
-			cancel()
-			switch {
-			case err == nil:
-				v.BalanceCredits, v.BalanceAvailable = me.BalanceCredits, true
-			case cloud.IsAuthError(err):
-				if _, aerr := s.apply(TokenRejected{AccessToken: cur.AccessToken}); aerr != nil {
-					log.Printf("云端拒绝了令牌，转为未登录时出错: %v", aerr)
-				} else {
-					v = View{Configured: true, Status: KindSignedOut}
-				}
-			default:
-				log.Printf("现取余额失败，余额暂不可用: %s", errorCode(err))
-			}
-		}
+		v.Status, v.UserID, v.Email, v.ExpiresAt = KindSignedIn, c.UserID, c.Email, c.ExpiresAt
 	case Pending:
-		v.Status, v.ExpiresAt = KindPending, cur.ExpiresAt()
+		v.Status, v.ExpiresAt = KindPending, c.ExpiresAt()
 	default:
 		v.Status = KindSignedOut
 	}
 	s.mu.Lock()
 	v.Notice = s.notice
 	s.mu.Unlock()
+	return v
+}
+
+// View 返回当前账号视图。已登录时现取余额：云端报 TOKEN_ 错误就转为未登录，
+// 云端不可达、超时、报别的错只让余额暂不可用，保持已登录。
+// 云端调用可能很慢：返回后重新核对当前会话，会话已变（退出、换号、作废）就按当前状态回答，
+// 不用旧会话的邮箱和余额盖住新状态。
+func (s *Service) View(ctx context.Context) View {
+	cur := s.current()
+	v := s.viewOf(cur)
+	si, ok := cur.(SignedIn)
+	if !ok || !v.Configured {
+		return v
+	}
+	mctx, cancel := context.WithTimeout(ctx, meTimeout)
+	me, err := s.cloud.Me(mctx)
+	cancel()
+	if err != nil && cloud.IsAuthError(err) {
+		if _, aerr := s.apply(TokenRejected{AccessToken: si.AccessToken}); aerr != nil {
+			log.Printf("云端拒绝了令牌，转为未登录时出错: %v", aerr)
+		}
+		return s.viewOf(s.current())
+	}
+	if now, same := s.current().(SignedIn); !same || now.AccessToken != si.AccessToken {
+		return s.viewOf(s.current())
+	}
+	if err != nil {
+		log.Printf("现取余额失败，余额暂不可用: %s", describeCloudError(err))
+		return v
+	}
+	v.BalanceCredits, v.BalanceAvailable = me.BalanceCredits, true
 	return v
 }
 

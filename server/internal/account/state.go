@@ -42,11 +42,13 @@ type Pending struct {
 }
 
 // SignedIn 已登录。AccessToken 是凭据，String/GoString 会把它隐去。
+// Origin 是签发这个令牌的云端地址（规范化后），令牌只能交给这个地址；与当前配置的云端不一致就作废。
 type SignedIn struct {
 	AccessToken string
 	ExpiresAt   time.Time
 	UserID      string // 云端的不透明 ID，不要解析
 	Email       string
+	Origin      string
 }
 
 func (SignedOut) Kind() Kind { return KindSignedOut }

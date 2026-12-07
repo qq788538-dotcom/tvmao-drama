@@ -86,12 +86,14 @@ func (h *AccountHandler) Logout(w http.ResponseWriter, r *http.Request) {
 //
 //	响应 {"loginUrl": "...", "expiresAt": "RFC 3339"}
 func (h *AccountHandler) LoginStart(w http.ResponseWriter, r *http.Request) {
-	ls, err := h.svc.StartLogin()
+	ls, err := h.svc.StartLogin(r.Context())
 	switch {
 	case errors.Is(err, cloud.ErrNotConfigured):
 		writeAccountError(w, http.StatusConflict, "CLOUD_NOT_CONFIGURED", "未配置云端")
 	case errors.Is(err, account.ErrAlreadySignedIn):
 		writeAccountError(w, http.StatusConflict, "ALREADY_SIGNED_IN", "已经登录，请先退出再登录")
+	case errors.Is(err, account.ErrCloudDown):
+		writeAccountError(w, http.StatusServiceUnavailable, "CLOUD_UNREACHABLE", account.ErrCloudDown.Error())
 	case err != nil:
 		writeAccountError(w, http.StatusInternalServerError, "LOGIN_START_FAILED", "无法发起登录，请重试")
 	default:

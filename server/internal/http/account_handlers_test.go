@@ -66,6 +66,7 @@ func newAcctEnv(t *testing.T) *acctEnv {
 	}
 	svc := account.New(account.NewSQLStore(dbtest.Open(t)), 5123, nil)
 	svc.SetCloud(stub)
+	svc.SetOrigin("http://cloud.test")
 	env := &acctEnv{cloud: stub, svc: svc}
 	var hosts []string
 	env.srv = httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {

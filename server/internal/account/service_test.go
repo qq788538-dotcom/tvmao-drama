@@ -18,8 +18,9 @@ import (
 type memStore struct {
 	mu sync.Mutex
 	m  map[string]string
-	// failSet 让下一次 Set 失败
-	failSet bool
+	// failSet 让下一次 Set 失败；failDelete 让 Delete 一直失败
+	failSet    bool
+	failDelete bool
 }
 
 func newMemStore() *memStore { return &memStore{m: map[string]string{}} }
@@ -41,6 +42,9 @@ func (s *memStore) Set(k, v string) error {
 func (s *memStore) Delete(k string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failDelete {
+		return errors.New("磁盘删除失败")
+	}
 	delete(s.m, k)
 	return nil
 }
@@ -97,6 +101,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.svc = New(f.store, 5123, func() time.Time { return *f.now })
 	f.svc.SetCloud(f.cloud)
+	f.svc.SetOrigin(testOrigin)
 	prev := log.Writer()
 	log.SetOutput(f.logs)
 	t.Cleanup(func() { log.SetOutput(prev) })
@@ -106,7 +111,7 @@ func newFixture(t *testing.T) *fixture {
 // start 发起登录，返回云端登录地址里的 state。
 func (f *fixture) start(t *testing.T) string {
 	t.Helper()
-	ls, err := f.svc.StartLogin()
+	ls, err := f.svc.StartLogin(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +131,7 @@ func (f *fixture) login(t *testing.T) {
 
 func TestStartLoginBuildsCloudURL(t *testing.T) {
 	f := newFixture(t)
-	ls, err := f.svc.StartLogin()
+	ls, err := f.svc.StartLogin(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +158,7 @@ func TestStartLoginBuildsCloudURL(t *testing.T) {
 func TestStartLoginNotConfigured(t *testing.T) {
 	f := newFixture(t)
 	f.cloud.configured = false
-	if _, err := f.svc.StartLogin(); !errors.Is(err, cloud.ErrNotConfigured) {
+	if _, err := f.svc.StartLogin(context.Background()); !errors.Is(err, cloud.ErrNotConfigured) {
 		t.Fatalf("err = %v", err)
 	}
 	if f.svc.current().Kind() != KindSignedOut {
@@ -357,7 +362,7 @@ func TestStrangerCallbackWhileSignedInKeepsSession(t *testing.T) {
 func TestStartLoginWhileSignedInRejected(t *testing.T) {
 	f := newFixture(t)
 	f.login(t)
-	if _, err := f.svc.StartLogin(); !errors.Is(err, ErrAlreadySignedIn) {
+	if _, err := f.svc.StartLogin(context.Background()); !errors.Is(err, ErrAlreadySignedIn) {
 		t.Fatalf("err = %v", err)
 	}
 	if f.svc.current().Kind() != KindSignedIn {
@@ -365,7 +370,7 @@ func TestStartLoginWhileSignedInRejected(t *testing.T) {
 	}
 	// 令牌过期后可以重新登录
 	*f.now = t0.Add(2 * time.Hour)
-	if _, err := f.svc.StartLogin(); err != nil {
+	if _, err := f.svc.StartLogin(context.Background()); err != nil {
 		t.Fatalf("过期后应能重新登录：%v", err)
 	}
 }
