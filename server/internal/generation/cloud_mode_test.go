@@ -41,6 +41,21 @@ func hitCounter(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	return srv, &n
 }
 
+// 在途任务：升级前提交的任务在库里记的是 base 上的指纹字节。升级后重启续轮询时，自填凭据算出的指纹必须与它一致，
+// 不能被判成「上游已变更」。下面的字面量是 base 上 UpstreamFingerprint 的实际输出。
+func TestInFlightTaskFingerprintFromBeforeUpgradeIsNotChanged(t *testing.T) {
+	const recordedBeforeUpgrade = "https://a.example#a4a6d307ad00fa67" // base: UpstreamFingerprint("https://a.example", "sk-a")
+	if upstreamFingerprintChanged(recordedBeforeUpgrade, "https://a.example", "sk-a") {
+		t.Fatal("升级前记下的指纹被判成上游已变更")
+	}
+	if !upstreamFingerprintChanged(recordedBeforeUpgrade, "https://a.example", "sk-other") {
+		t.Fatal("换 Key 仍应判成已变更")
+	}
+	if upstreamFingerprintChanged("", "https://a.example", "sk-a") {
+		t.Fatal("旧任务没有指纹，应放行")
+	}
+}
+
 func TestUpstreamCredentialsCloudModeReturnsSentinel(t *testing.T) {
 	srv, hits := hitCounter(t)
 	for name, m := range map[string]*models.ModelConfig{
