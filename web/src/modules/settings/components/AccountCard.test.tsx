@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntApp } from 'antd';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from '@/shared/queryClient';
 import { AccountApiError, type AccountView } from '../accountApi';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), start: vi.fn(), logout: vi.fn(), open: vi.fn() }));
@@ -91,7 +92,7 @@ describe('AccountCard', () => {
     fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
     await waitFor(() => expect(mocks.logout).toHaveBeenCalledTimes(1));
     window.dispatchEvent(new Event('focus'));
-    document.dispatchEvent(new Event('visibilitychange'));
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 30));
     await act(async () => {
       deleted(signedOut);
@@ -190,8 +191,32 @@ describe('AccountCard', () => {
     const n = mocks.get.mock.calls.length;
     window.dispatchEvent(new Event('focus'));
     await waitFor(() => expect(mocks.get.mock.calls.length).toBe(n + 1));
-    document.dispatchEvent(new Event('visibilitychange'));
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
     await waitFor(() => expect(mocks.get.mock.calls.length).toBe(n + 2));
+  });
+
+  it('生产的 QueryClient 配置下，账号数据已陈旧、登录进行中窗口重新可见或获得焦点：库自己也不发账号查询', async () => {
+    mocks.get.mockResolvedValue(signedOut);
+    let started!: (v: unknown) => void;
+    mocks.start.mockImplementation(() => new Promise((r) => (started = r)));
+    mocks.open.mockResolvedValue(undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      renderCard(new QueryClient({ defaultOptions: queryClient.getDefaultOptions() }));
+      fireEvent.click(await screen.findByRole('button', { name: /登\s*录/ }));
+      await waitFor(() => expect(mocks.start).toHaveBeenCalledTimes(1));
+      vi.setSystemTime(Date.now() + 35_000); // 首次查询结果距今 35 秒，超过 staleTime
+      // 真实浏览器里 visibilitychange 派发在 document 上并冒泡到 window，库的监听器挂在 window 上
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        started({ loginUrl: 'http://login.test/x', expiresAt: '2026-12-06T08:05:00Z' });
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('登录中：显示等待说明和取消按钮，取消调用退出接口', async () => {
