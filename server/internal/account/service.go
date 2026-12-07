@@ -186,6 +186,37 @@ func (s *Service) Token(context.Context) (string, error) {
 	return "", cloud.ErrNoToken
 }
 
+// Identity 给出当前已登录会话的云端用户 ID 和签发它的云端地址（规范化后）；未登录、已过期或会话属于别的云端时 ok 为 false。
+// 不含令牌，不访问云端，可以在每次解析上游时调用。
+func (s *Service) Identity() (userID, origin string, ok bool) {
+	si, signedIn := s.current().(SignedIn)
+	if !signedIn {
+		return "", "", false
+	}
+	return si.UserID, si.Origin, true
+}
+
+// RejectToken 在云端拒绝了 token 之后调用：只有 token 仍是当前会话用的令牌时才回到未登录，
+// 迟到的旧请求不会踢掉刚重新登录的会话。
+func (s *Service) RejectToken(token string) {
+	if token == "" {
+		return
+	}
+	if _, err := s.apply(TokenRejected{AccessToken: token}); err != nil {
+		log.Printf("云端拒绝了令牌，转为未登录时出错: %v", err)
+	}
+}
+
+// RejectOnAuthError 在调用云端失败后调用：err 是 TOKEN_ 类错误（无效、过期、被撤销）时按 RejectToken 处理，返回 true。
+// token 是发起这次调用之前取到的令牌（Token），不是调用之后再取的。
+func (s *Service) RejectOnAuthError(token string, err error) bool {
+	if err == nil || !cloud.IsAuthError(err) {
+		return false
+	}
+	s.RejectToken(token)
+	return true
+}
+
 // foreignLocked 判断已登录的会话是不是别的云端（或旧格式、未配置云端时）签发的：
 // 这种会话的令牌绝不能交出去，也不能展示。
 func (s *Service) foreignLocked(st State) bool {
