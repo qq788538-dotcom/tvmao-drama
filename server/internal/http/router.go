@@ -65,6 +65,9 @@ type Deps struct {
 	CLI      *CLIHandler
 	CLIModel *CLIModelHandler
 	CLIAsset *CLIAssetHandler
+
+	// Account 是云端账号（登录、退出、余额）；nil 时不注册账号路由。回调路由挂在 localauth 之外，见 withAccountCallback。
+	Account *AccountHandler
 }
 
 // MustWireCLI 在启动期校验 CLI 契约的依赖都接上了，缺一个就 panic。
@@ -212,6 +215,12 @@ func NewRouter(d Deps) nethttp.Handler {
 
 			r.Get("/me", d.Me.Me)
 
+			if d.Account != nil {
+				r.Get("/account", d.Account.Get)
+				r.Delete("/account", d.Account.Logout)
+				r.Post("/account/login/start", d.Account.LoginStart)
+			}
+
 			r.Get("/projects", d.Project.List)
 			r.Post("/projects", d.Project.Create)
 			r.Route("/projects/{projectID}", func(r chi.Router) {
@@ -313,5 +322,5 @@ func NewRouter(d Deps) nethttp.Handler {
 			}
 		})
 	})
-	return r
+	return withAccountCallback(r, d.Account)
 }

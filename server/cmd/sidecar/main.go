@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/account"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/aicharacters"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/assets"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/builtin"
@@ -156,6 +157,9 @@ func run() error {
 		ln.Close()
 		return err
 	}
+
+	// 云端账号：回调地址要用监听端口，所以在 wire 之外、端口确定后接入。未设 MIAOJU_CLOUD_ORIGIN 时账号接口报「未配置云端」。
+	a.deps.Account = apphttp.NewAccountHandler(account.Wire(conn, port), a.deps.Auth.AllowedHosts)
 
 	// ctx 是整个进程的关闭信号（stdin SHUTDOWN/EOF、系统信号都会 cancel 它）。
 	ctx, cancel := context.WithCancel(context.Background())
