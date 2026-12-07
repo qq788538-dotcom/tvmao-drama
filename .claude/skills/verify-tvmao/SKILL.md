@@ -49,7 +49,7 @@ node scripts/ratchet/browser-smoke.mjs --task <任务号> --sub doctor     # 前
 
 `verify-*.sh` 脚本认 `MIAOJU_BIN`，没设时先找 PATH，再自己构建一份到证据目录。
 
-冒烟需要 Playwright：先找仓库和当前目录，再找 `NODE_PATH` 和 `npm root -g`（Homebrew 全局安装不用手工设 `NODE_PATH`）；都找不到时提示里会列出找过的目录和安装命令。
+冒烟需要 Playwright：先按 Node 的规则从仓库和当前目录找，再找 `NODE_PATH` 里每个目录的 `playwright` 和 `node_modules/playwright`，最后找 `npm root -g`（最多等 3 秒，超时或失败就跳过；Homebrew 全局安装不用手工设 `NODE_PATH`）；都找不到时提示里会列出找过的目录（一个都没有就说明没有可查的目录）和安装命令。
 
 冒烟打开 `/` 时前端会自动建一个默认项目，所以实例不再是空的。断言要按自己建的项目算，不要假设“实例里只有我的数据”。
 
@@ -101,7 +101,7 @@ export MIAOJU_CLOUD_ORIGIN=http://127.0.0.1:<端口>   # 在起 browser-mode.mjs
 ```
 
 - **不设 `MIAOJU_CLOUD_ORIGIN` 不起验证实例。** 起 `browser-mode.mjs` 之前先确认它指向本机假云端（`http://127.0.0.1:…`），设成别的地址就可能碰到真实云端。sidecar 从 `browser-mode.mjs` 继承环境变量。现状（带上游模式的代码，即 PR 46 之后）：sidecar 已经接入云端账号，设了这个变量，全新数据目录默认是**云端模式**；没设时账号接口报「未配置云端」，上游模式恒为自填。更早的代码（例如没合并 PR 46 之前的 `main`）不读这个变量，设不设都不改变 sidecar 的行为。`browser-mode.mjs` 本身不检查这个变量，所以「先设成本机假云端地址再起」靠验证者自觉。
-- **云端模式下没有本地模型可选**（`miaoju model list` 返回 `[]`），所以要走建图、选模型的验证（F1 等）得先把实例切到自填模式。`scripts/ratchet/verify-f1.sh` 在建图前自己做了这件事（`scripts/lib/ratchet-upstream-mode.mjs`）：读 `GET /api/v1/settings/general` 的 `upstreamMode`，是 `cloud` 才发 `PUT /api/v1/settings/upstream-mode {"mode":"custom"}`（只写这一个设置，不建任务）；已是自填、或旧代码没有这个字段时什么都不写。结果存在证据的 `upstream-mode.json`。手工验证别的功能需要自填模式时，自己用同一个接口切，并且只对验证实例：必须设了 `MIAOJU_ENDPOINT_DIR`，端口和网页令牌取自 `.ratchet/state/browser-mode.json`；不设 `MIAOJU_ENDPOINT_DIR` 时 `miaoju` 连的是用户正在用的喵剧，辅助脚本在那种情况下会拒绝写入。
+- **云端模式下没有本地模型可选**（`miaoju model list` 返回 `[]`），所以要走建图、选模型的验证（F1 等）得先把实例切到自填模式。`scripts/ratchet/verify-f1.sh` 在建图前自己做了这件事（`scripts/lib/ratchet-upstream-mode.mjs`）：读 `GET /api/v1/settings/general` 的 `upstreamMode`，是 `cloud` 才发 `PUT /api/v1/settings/upstream-mode {"mode":"custom"}`（只写这一个设置，不建任务）；已是自填、或旧代码没有这个字段时什么都不写。结果存在证据的 `upstream-mode.json`。手工验证别的功能需要自填模式时，直接调同一个辅助脚本（`REPO` 是本仓库根目录的绝对路径，`MIAOJU_ENDPOINT_DIR` 按第 2 节设好）：`MIAOJU_ENDPOINT_DIR="$MIAOJU_ENDPOINT_DIR" node "$REPO/scripts/lib/ratchet-upstream-mode.mjs" --state "$REPO/.ratchet/state/browser-mode.json"`，输出里的 `action` 是 `switched`、`none` 或 `skipped-no-upstream-mode`。它只对 browser-mode **自己新建的临时数据目录**上的验证实例写：state 里 `ownDataDir` 必须为 true（用 `--data-dir` 指到已有目录起的实例是 false，脚本拒绝、退出码 1，F1 也随之失败，提示手工确认后自己切换，避免改到日常库）；必须设了 `MIAOJU_ENDPOINT_DIR` 且等于 state 的 `endpointDir`，端口和网页令牌取自 `.ratchet/state/browser-mode.json`；不设 `MIAOJU_ENDPOINT_DIR` 时 `miaoju` 连的是用户正在用的喵剧，辅助脚本在那种情况下也会拒绝写入。F1 跑完后会检查这个脚本的退出码、输出非空且 `action` 是认得的值，否则不建图。
 - 要验证云端模式本身，就不要切；切到自填会把这个实例的模式存成「显式自填」，之后不再推断。
 - 登录页自动放行，授权码一次有效，PKCE 和回调地址都校验。手工拿令牌：先 `GET /api/v1/desktop/auth/login?redirect_uri=http://127.0.0.1:<端口>/cb&state=<s>&code_challenge=<base64url(sha256(verifier))>&code_challenge_method=S256`，从 302 的 `Location` 里取 `code`，再 `POST /api/v1/desktop/auth/exchange`，body 是四个字符串字段 `code`、`state`、`redirectUri`、`codeVerifier` 的 JSON（有效示例见契约 `auth.exchange.request`，例如 `{"code":"<上一步取到的 code>","state":"<s>","redirectUri":"http://127.0.0.1:<端口>/cb","codeVerifier":"<verifier>"}`，尖括号处换成真实值；`redirectUri` 要与登录时一字不差），响应里的 `accessToken` 就是令牌。没经登录页签发的码、用过的码都返回 `CODE_INVALID`。
 - 余额从 1000 起，图 10、视频 100、音频 20、对话 1。生成返回假云端自己托管的极小固定产物。视频是占位字节，不能播放。

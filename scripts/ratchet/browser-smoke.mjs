@@ -27,10 +27,13 @@ function arg(name, fallback) {
   return i > 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
 }
 
+// npm root -g 偶尔很慢或卡住：给个上限，超时或失败就跳过这一来源。
+const NPM_ROOT_TIMEOUT_MS = 3000;
+
 // 全局安装路径：NODE_PATH（可含多个，用平台分隔符隔开）、npm 的全局 node_modules（Homebrew 的 Node 在 /opt/homebrew/lib/node_modules）。
 function globalModuleDirs() {
   const dirs = (process.env.NODE_PATH || '').split(delimiter).filter(Boolean);
-  const npm = spawnSync('npm', ['root', '-g'], { encoding: 'utf8' });
+  const npm = spawnSync('npm', ['root', '-g'], { encoding: 'utf8', timeout: NPM_ROOT_TIMEOUT_MS });
   if (npm.status === 0 && npm.stdout.trim()) dirs.push(npm.stdout.trim());
   return dirs;
 }
@@ -44,20 +47,25 @@ function loadPlaywright() {
       // 试下一个
     }
   }
-  // 全局安装的包不在上面的解析路径里：直接按目录找
+  // 全局安装的包不在上面的解析路径里：按目录找。每个目录既试 <目录>/playwright，也试 <目录>/node_modules/playwright
+  // （NODE_PATH=/deps、包装在 /deps/node_modules/playwright 的写法）。
   const tried = [];
   for (const dir of globalModuleDirs()) {
     tried.push(dir);
-    try {
-      return require(join(dir, 'playwright'));
-    } catch {
-      // 试下一个
+    for (const candidate of [join(dir, 'playwright'), join(dir, 'node_modules', 'playwright')]) {
+      try {
+        return require(candidate);
+      } catch {
+        // 试下一个
+      }
     }
   }
   try {
     return require('playwright');
   } catch {
-    const where = tried.length ? `；已找过全局目录：${tried.join('、')}` : '';
+    const where = tried.length
+      ? `；已找过全局目录：${tried.join('、')}`
+      : '；没有可查的全局目录（NODE_PATH 没设，npm root -g 也没给出目录）';
     throw new Error(`找不到 playwright${where}。先 npm i -g playwright && npx playwright install chromium`);
   }
 }

@@ -24,9 +24,15 @@ Preconditions:
 
 - 已按 SKILL.md 起好验证实例，`MIAOJU_ENDPOINT_DIR` 指向它，doctor 通过。
 - 当前目录是一个空的临时目录（`project use` 会把项目绑定到当前目录）。
+- 设好 `REPO=<本仓库根目录的绝对路径>`（下面第一步要在仓库里找辅助脚本）。
 
 一键跑：`scripts/ratchet/verify-f1.sh <任务号>`。下面是它做的每一步，手动跑时照抄：
 
+- **切到自填模式（先做，只对临时验证实例）。** 配了假云端的全新数据目录默认是云端模式，`model list` 是空的，取不到图片模型：
+  `MIAOJU_ENDPOINT_DIR="$MIAOJU_ENDPOINT_DIR" node "$REPO/scripts/lib/ratchet-upstream-mode.mjs" --state "$REPO/.ratchet/state/browser-mode.json"`。
+  输出一行 JSON，`action` 是 `switched`（刚切）、`none`（本来就是自填）或 `skipped-no-upstream-mode`（旧代码没有这个概念），退出码 0。
+  它只在 state 里 `ownDataDir` 为 true（数据目录是 browser-mode 自己新建的临时目录）、且 `MIAOJU_ENDPOINT_DIR` 已设并指向这个实例时才写；
+  用 `--data-dir` 指到已有目录起的实例它会拒绝（退出码 1），那种实例要自己手工确认后再切。
 - **建项目。** `${MIAOJU_BIN:-miaoju} project create --name "F1 验证 <任务号>"`，然后 `${MIAOJU_BIN:-miaoju} project use <id>`。退出码 0，返回项目 id。
 - **选模型。** `${MIAOJU_BIN:-miaoju} model list`。取 `kind=image` 且 `available=true` 的一个 `modelId`。只读，不运行。
 - **上传参考图。** `${MIAOJU_BIN:-miaoju} asset upload ./ref.png --create-node`。返回的 `node.type` 是 `image-input`。

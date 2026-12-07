@@ -10,6 +10,8 @@
 //   - 响应里没有 upstreamMode（旧代码没有这个概念，例如 main）：什么都不写，视为本来就是自填。
 //
 // 写操作只落到验证实例：端口和令牌只从 browser-mode.mjs 写的 state 文件取，并且要同时满足
+//   0. state 里 ownDataDir 为 true：数据目录是 browser-mode 自己新建的临时目录（没传 --data-dir）。
+//      传了 --data-dir（可能指到日常数据目录）时 ownDataDir 为 false，缺失也按 false：不写，报错退出，让人手工确认后自己切换；
 //   1. 环境变量 MIAOJU_ENDPOINT_DIR 已设置且等于 state 里的 endpointDir（没设时 miaoju 连的是用户正在用的喵剧，拒绝）；
 //   2. 该目录下的 cli-endpoint.json 是 browser-mode 写的（appVersion 为 ratchet-browser-mode）且端口等于 state 里的 sidecarPort；
 //   3. 只连 127.0.0.1。
@@ -18,7 +20,7 @@
 // 用法：MIAOJU_ENDPOINT_DIR=<endpointDir> node scripts/lib/ratchet-upstream-mode.mjs [--state .ratchet/state/browser-mode.json]
 // 输出一行 JSON：{"action":"none|switched|skipped-no-upstream-mode","before":…,"after":…,"requests":["GET …","PUT …"]}。
 // 退出码：0 = 实例处于自填（或没有上游模式概念）；1 = 失败。
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +31,9 @@ const BROWSER_MODE_APP = 'ratchet-browser-mode';
 
 /** 确认 state 描述的是本次 browser-mode 起的验证实例，否则抛错。返回 {port, token}。 */
 export function resolveTarget(state, env, readJson = (p) => JSON.parse(readFileSync(p, 'utf8'))) {
+  if (!state || state.ownDataDir !== true) {
+    throw new Error('数据目录不是 browser-mode 新建的临时目录，脚本不会改它的上游模式，请手工确认后自己切换');
+  }
   const dir = state && state.endpointDir;
   if (!dir) throw new Error('state 里没有 endpointDir：不是 browser-mode 写的状态文件');
   if (!env.MIAOJU_ENDPOINT_DIR) {
@@ -97,7 +102,17 @@ async function main() {
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// 入口判断按真实路径比较：通过符号链接运行时 argv[1] 保留链接路径，import.meta.url 是物理路径，字符串比较会让 main 不执行。
+function isEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntry()) {
   main().catch((e) => {
     process.stderr.write(`[upstream-mode] ${e instanceof Error ? e.message : e}\n`);
     process.exit(1);

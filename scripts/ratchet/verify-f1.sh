@@ -78,8 +78,32 @@ check() {
 # 0. 建图前先把验证实例钉成自填模式：配了假云端地址的全新数据目录默认是云端模式，没有本地模型可选。
 #    只在实例是云端模式时写一个设置（PUT /api/v1/settings/upstream-mode），不建任务；已是自填、或旧代码没有这个概念时什么都不写。
 #    写操作只会落到上面 MIAOJU_ENDPOINT_DIR 指向的验证实例；那个变量没设或对不上时脚本会拒绝并报错。
-run upstream-mode.json node "$ROOT/scripts/lib/ratchet-upstream-mode.mjs" --state "$STATE"
-echo "上游模式：$(json "$OUT/upstream-mode.json" "d['action']")（${MIAOJU_ENDPOINT_DIR} 上的验证实例）" >> "$LOG"
+# 不用 run：失败时要把辅助脚本的 stderr（含「数据目录不是 browser-mode 新建的临时目录…」这类提示）直接打给人看。
+UM_CODE=0
+node "$ROOT/scripts/lib/ratchet-upstream-mode.mjs" --state "$STATE" > "$OUT/upstream-mode.json" 2> "$OUT/upstream-mode.json.stderr" || UM_CODE=$?
+printf 'node scripts/lib/ratchet-upstream-mode.mjs --state %s exit=%d\n' "$STATE" "$UM_CODE" >> "$LOG"
+if [[ $UM_CODE -ne 0 ]]; then
+  cat "$OUT/upstream-mode.json.stderr" >&2
+  echo "失败：切到自填模式没成功（退出码 ${UM_CODE}），不建图。见 $OUT/upstream-mode.json.stderr" | tee -a "$LOG" >&2
+  exit 1
+fi
+# 退出码 0 还不够：输出必须非空、能解析、action 是认得的值，否则（例如入口没执行）不能当成已经钉好了模式。
+if [[ ! -s "$OUT/upstream-mode.json" ]]; then
+  echo "失败：切模式脚本退出码 0 却没有输出（$OUT/upstream-mode.json 为空），不建图" | tee -a "$LOG" >&2
+  exit 1
+fi
+UM_ACTION="$(json "$OUT/upstream-mode.json" "d['action']")" || {
+  echo "失败：读不出 $OUT/upstream-mode.json 里的 action，不建图" | tee -a "$LOG" >&2
+  exit 1
+}
+case "$UM_ACTION" in
+  none | switched | skipped-no-upstream-mode) ;;
+  *)
+    echo "失败：切模式脚本给出不认识的 action：${UM_ACTION}，不建图" | tee -a "$LOG" >&2
+    exit 1
+    ;;
+esac
+echo "上游模式：${UM_ACTION}（${MIAOJU_ENDPOINT_DIR} 上的验证实例）" >> "$LOG"
 
 # 1. 一张 64×64 的纯色 PNG 当参考图（不需要任何外部文件）
 python3 - <<'PY'
