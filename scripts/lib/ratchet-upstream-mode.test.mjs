@@ -2,12 +2,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ensureCustomMode, resolveTarget } from './ratchet-upstream-mode.mjs';
 
 const TOKEN = 'a'.repeat(64);
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const HELPER = join(ROOT, 'scripts', 'lib', 'ratchet-upstream-mode.mjs');
 
 /** 假 sidecar：mode 为 undefined 表示旧代码（没有 upstreamMode 字段），为 null 表示没有这个路由。 */
 function fakeSidecar(initial) {
@@ -49,7 +53,7 @@ function fakeSidecar(initial) {
 function instance(port, over = {}) {
   const endpointDir = mkdtempSync(join(tmpdir(), 'ratchet-um-test-'));
   writeFileSync(join(endpointDir, 'cli-endpoint.json'), JSON.stringify({ version: 1, port, token: 'x', appVersion: 'ratchet-browser-mode', ...over.endpoint }));
-  const st = { endpointDir, sidecarPort: port, url: `http://localhost:5173/?ratchet_port=${port}&ratchet_token=${TOKEN}`, ...over.state };
+  const st = { endpointDir, sidecarPort: port, ownDataDir: true, url: `http://localhost:5173/?ratchet_port=${port}&ratchet_token=${TOKEN}`, ...over.state };
   return { st, env: { MIAOJU_ENDPOINT_DIR: endpointDir, ...over.env }, cleanup: () => rmSync(endpointDir, { recursive: true, force: true }) };
 }
 
@@ -146,5 +150,74 @@ test('resolveTarget 只返回 127.0.0.1 上 state 里的端口和 url 里的令�
     assert.deepEqual(resolveTarget(inst.st, inst.env), { port: 4321, token: TOKEN });
   } finally {
     inst.cleanup();
+  }
+});
+
+test('ownDataDir 为 true（数据目录是 browser-mode 自己建的临时目录）：允许写', async () => {
+  const s = await fakeSidecar('cloud');
+  const inst = instance(s.port, { state: { ownDataDir: true } });
+  try {
+    const r = await ensureCustomMode(inst.st, { env: inst.env });
+    assert.equal(r.action, 'switched');
+  } finally {
+    s.close();
+    inst.cleanup();
+  }
+});
+
+test('ownDataDir 为 false 或缺失（--data-dir 指到已有目录）：拒绝，一个请求都不发，日常库不会被改', async () => {
+  const s = await fakeSidecar('cloud');
+  const cases = [instance(s.port, { state: { ownDataDir: false } }), instance(s.port, { state: { ownDataDir: undefined } })];
+  try {
+    for (const inst of cases) {
+      await assert.rejects(
+        ensureCustomMode(inst.st, { env: inst.env }),
+        /数据目录不是 browser-mode 新建的临时目录，脚本不会改它的上游模式，请手工确认后自己切换/,
+      );
+    }
+    assert.deepEqual(s.state.seen, []);
+    assert.equal(s.state.mode, 'cloud');
+  } finally {
+    s.close();
+    for (const inst of cases) inst.cleanup();
+  }
+});
+
+function runHelper(scriptPath, inst, statePath) {
+  return new Promise((ok) => {
+    const child = spawn(process.execPath, [scriptPath, '--state', statePath], { env: { PATH: process.env.PATH, ...inst.env } });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => (stdout += c));
+    child.stderr.on('data', (c) => (stderr += c));
+    child.on('close', (code) => ok({ code, stdout, stderr }));
+  });
+}
+
+test('通过符号链接路径运行：行为和从真实路径运行一致（成功和拒绝都一样）', async () => {
+  const link = join(mkdtempSync(join(tmpdir(), 'ratchet-um-link-')), 'repo');
+  symlinkSync(ROOT, link);
+  const linkedHelper = join(link, 'scripts', 'lib', 'ratchet-upstream-mode.mjs');
+  const dirs = [];
+  try {
+    for (const ownDataDir of [true, false]) {
+      const results = [];
+      for (const script of [HELPER, linkedHelper]) {
+        const s = await fakeSidecar('cloud');
+        const inst = instance(s.port, { state: { ownDataDir } });
+        const statePath = join(inst.st.endpointDir, 'state.json');
+        writeFileSync(statePath, JSON.stringify(inst.st));
+        dirs.push(inst);
+        const r = await runHelper(script, inst, statePath);
+        s.close();
+        results.push({ code: r.code, action: r.stdout ? JSON.parse(r.stdout).action : '', stderr: r.stderr, put: s.state.seen.includes('PUT /api/v1/settings/upstream-mode') });
+      }
+      assert.deepEqual(results[1], results[0], `ownDataDir=${ownDataDir}`);
+      assert.equal(results[1].code, ownDataDir ? 0 : 1);
+      assert.equal(results[1].put, ownDataDir);
+    }
+  } finally {
+    for (const inst of dirs) inst.cleanup();
+    rmSync(dirname(link), { recursive: true, force: true });
   }
 });
