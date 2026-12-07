@@ -192,6 +192,11 @@ func (s *Service) RunNode(ctx context.Context, userID, projectID int64, nodeID s
 		PresetParams: presetParams,
 	})
 	if err != nil {
+		// 云端模式在本版本里不接受生成任务：切回自填网关即可，不可重试，归 INVALID_ARGUMENT——
+		// 落 UPSTREAM_UNAVAILABLE 会被 CLI 当瞬时故障自动重试。
+		if errors.Is(err, models.ErrCloudModeUnsupported) {
+			return RunResponse{}, New(CodeInvalidArgument, models.ErrCloudModeUnsupported.Error()).WithCause(err)
+		}
 		// 存储已满：用户清理素材可自解，归 INVALID_ARGUMENT（不可重试）——
 		// 落 UPSTREAM_UNAVAILABLE 会被 CLI 当瞬时故障重试，重试改变不了配额。
 		if errors.Is(err, generation.ErrStorageQuotaExceeded) {

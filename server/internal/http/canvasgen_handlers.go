@@ -10,6 +10,7 @@ import (
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/assets"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/canvasgen"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/generation"
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 )
 
 // CanvasGenHandler 是自由画布 AI 生成的入口:恒异步入队 + 前端轮询任务状态。
@@ -88,6 +89,11 @@ func (h *CanvasGenHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		var durErr *generation.InputDurationError
 		if errors.As(err, &durErr) {
 			writeError(w, http.StatusBadRequest, durErr.Error())
+			return
+		}
+		// 云端模式在本版本里不接受生成任务：409 + 能照着做的说明，不是网关故障。
+		if errors.Is(err, models.ErrCloudModeUnsupported) {
+			writeCloudModeUnsupported(w)
 			return
 		}
 		// 存储已满：提交时拦（产物落库永远放行），409 与上传闸同语义，
