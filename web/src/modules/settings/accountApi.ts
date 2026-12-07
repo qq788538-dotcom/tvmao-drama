@@ -32,12 +32,13 @@ export class AccountApiError extends Error {
   }
 }
 
-async function request<T>(method: 'GET' | 'POST' | 'DELETE', path: string): Promise<T> {
+async function request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, signal?: AbortSignal): Promise<T> {
   const info = await getServerInfo();
   let resp: Response;
   try {
-    resp = await fetch(buildHttpUrl(info, `/api/v1/account${path}`), { method, headers: { ...authHeaders(info) } });
-  } catch {
+    resp = await fetch(buildHttpUrl(info, `/api/v1/account${path}`), { method, headers: { ...authHeaders(info) }, signal });
+  } catch (e) {
+    if (signal?.aborted) throw e; // 被取消的请求不是「连接失败」
     throw new Error('连接本地服务失败，请稍后重试');
   }
   const text = await resp.text();
@@ -53,7 +54,7 @@ async function request<T>(method: 'GET' | 'POST' | 'DELETE', path: string): Prom
   return data as T;
 }
 
-export const getAccount = () => request<AccountView>('GET', '');
+export const getAccount = (signal?: AbortSignal) => request<AccountView>('GET', '', signal);
 export const startLogin = () => request<LoginStart>('POST', '/login/start');
 /** 退出；登录中时等于取消登录。返回退出后的账号状态。 */
 export const logout = () => request<AccountView>('DELETE', '');

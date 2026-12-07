@@ -4,17 +4,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntApp } from 'antd';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { AccountView } from '../accountApi';
+import { AccountApiError, type AccountView } from '../accountApi';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), start: vi.fn(), logout: vi.fn(), open: vi.fn() }));
-vi.mock('../accountApi', () => ({
-  getAccount: () => mocks.get(),
+vi.mock('../accountApi', async (orig) => ({
+  ...(await orig<typeof import('../accountApi')>()),
+  getAccount: (signal?: AbortSignal) => mocks.get(signal),
   startLogin: () => mocks.start(),
   logout: () => mocks.logout(),
 }));
 vi.mock('@/shared/openExternal', () => ({ openExternal: (u: string) => mocks.open(u) }));
 
-import { AccountCard, accountRefetchInterval } from './AccountCard';
+import { AccountCard, accountRefetchInterval, PENDING_POLL_MS } from './AccountCard';
 
 const signedOut: AccountView = { configured: true, status: 'signedOut', balanceAvailable: false };
 
@@ -49,6 +50,59 @@ describe('AccountCard', () => {
     mocks.get.mockResolvedValue({ ...signedOut, notice: '登录已过期，请重新登录' });
     renderCard();
     expect(await screen.findByText('登录已过期，请重新登录')).toBeTruthy();
+  });
+
+  it('云端连不上：点登录后卡片留在未登录，并显示可读的原因', async () => {
+    mocks.get.mockResolvedValue(signedOut);
+    mocks.start.mockRejectedValue(new AccountApiError(503, '连不上云端，请稍后再试', 'CLOUD_UNREACHABLE'));
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: /登\s*录/ }));
+    expect(await screen.findByText('连不上云端，请稍后再试')).toBeTruthy();
+    expect(mocks.open).not.toHaveBeenCalled();
+    expect(screen.queryByText('登录中')).toBeNull();
+    expect(screen.getByRole('button', { name: /登\s*录/ })).toBeTruthy();
+  });
+
+  it('退出后，退出前发出的账号查询迟到返回也不能把卡片盖回已登录', async () => {
+    const signedIn = { configured: true, status: 'signedIn', email: 'user@example.test', userId: '1001', balanceAvailable: true, balanceCredits: 1000 };
+    let late!: (v: unknown) => void;
+    mocks.get.mockResolvedValueOnce(signedIn).mockImplementationOnce(() => new Promise((r) => (late = r)));
+    mocks.logout.mockResolvedValue(signedOut);
+    renderCard();
+    expect(await screen.findByText('user@example.test')).toBeTruthy();
+    window.dispatchEvent(new Event('focus')); // 发出第二个查询，挂起
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
+    expect(await screen.findByRole('button', { name: /登\s*录/ })).toBeTruthy();
+    late(signedIn); // 迟到的旧响应
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByText('user@example.test')).toBeNull();
+    expect(screen.getByRole('button', { name: /登\s*录/ })).toBeTruthy();
+  });
+
+  it('退出和发起登录都会取消在途的账号查询', async () => {
+    const signals: AbortSignal[] = [];
+    mocks.get.mockImplementation((signal?: AbortSignal) => {
+      if (signal) signals.push(signal);
+      return Promise.resolve(signedOut);
+    });
+    mocks.start.mockResolvedValue({ loginUrl: 'http://login.test/x', expiresAt: '2026-12-06T08:05:00Z' });
+    mocks.open.mockResolvedValue(undefined);
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: /登\s*录/ }));
+    await waitFor(() => expect(mocks.start).toHaveBeenCalled());
+    expect(signals.length).toBeGreaterThan(0);
+  });
+
+  it('窗口重新获得焦点或页面变为可见时立刻查一次', async () => {
+    mocks.get.mockResolvedValue({ configured: true, status: 'pending', balanceAvailable: false });
+    renderCard();
+    await screen.findByText('登录中');
+    const n = mocks.get.mock.calls.length;
+    window.dispatchEvent(new Event('focus'));
+    await waitFor(() => expect(mocks.get.mock.calls.length).toBe(n + 1));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(mocks.get.mock.calls.length).toBe(n + 2));
   });
 
   it('登录中：显示等待说明和取消按钮，取消调用退出接口', async () => {
@@ -107,8 +161,9 @@ describe('AccountCard', () => {
 });
 
 describe('accountRefetchInterval', () => {
-  it('登录中 2 秒轮询，已登录 60 秒刷新，其余不轮询', () => {
-    expect(accountRefetchInterval({ ...signedOut, status: 'pending' })).toBe(2000);
+  it('登录中 0.5 秒轮询（回调完成到卡片更新不超过 2 秒），已登录 60 秒刷新，其余不轮询', () => {
+    expect(PENDING_POLL_MS).toBeLessThanOrEqual(500);
+    expect(accountRefetchInterval({ ...signedOut, status: 'pending' })).toBe(PENDING_POLL_MS);
     expect(accountRefetchInterval({ ...signedOut, status: 'signedIn' })).toBe(60_000);
     expect(accountRefetchInterval(signedOut)).toBe(false);
     expect(accountRefetchInterval(undefined)).toBe(false);
