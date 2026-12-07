@@ -59,6 +59,7 @@ const ERRORS = {
   AUDIENCE_DENIED: [403, false, '令牌受众不是 desktop'],
   INSUFFICIENT_BALANCE: [400, false, '可用余额不足'],
   MODEL_NOT_FOUND: [404, false, '模型不存在'],
+  NOT_FOUND: [404, false, '接口不存在'],
   GENERATION_NOT_FOUND: [404, false, '任务不存在'],
   INVALID_REQUEST: [400, false, '请求参数有误'],
   CODE_INVALID: [400, false, '授权码无效'],
@@ -354,12 +355,12 @@ export async function startFakeCloud(options = {}) {
   async function handleExchange(req) {
     const body = await readJson(req);
     const { code, state, redirectUri, codeVerifier } = body;
+    // 不管后面的校验成不成功，请求里带了已签发的码就作废它（包括字段校验失败的请求）
+    const issued = typeof code === 'string' ? codes.get(code) : undefined;
+    if (issued) codes.delete(code);
     for (const [name, v] of Object.entries({ code, state, redirectUri, codeVerifier })) {
       if (typeof v !== 'string' || !v) throw new ApiError('INVALID_REQUEST', `缺少 ${name}`);
     }
-    // 不管校验成功与否，码都只能用这一次
-    const issued = codes.get(code);
-    codes.delete(code);
     if (!issued) throw new ApiError('CODE_INVALID');
     if (redirectUri !== issued.redirectUri) throw new ApiError('CODE_INVALID', '回调地址与登录时不一致');
     if (sha256b64url(codeVerifier) !== issued.challenge) throw new ApiError('CODE_INVALID', 'PKCE 校验失败');
@@ -399,18 +400,20 @@ export async function startFakeCloud(options = {}) {
     const body = await readJson(req);
     const { modelId } = body;
     const idempotencyKey = req.headers['idempotency-key'];
-    if (typeof modelId !== 'string' || !modelId) throw new ApiError('INVALID_REQUEST', '缺少 modelId');
     if (typeof idempotencyKey !== 'string' || !idempotencyKey) throw new ApiError('INVALID_REQUEST', '缺少请求头 Idempotency-Key');
-    const inputs = readInputs(body);
 
     if (fault === 'idempotency_in_progress') throw new ApiError('IDEMPOTENCY_IN_PROGRESS');
-    // 先比幂等键，再看模型是否存在：同键换成任何别的模型（包括不存在、文本模型）都是冲突
-    const fingerprint = canonicalJson([modelId, inputs]);
+    // 同键比较先于内容校验：同键换了内容（包括新内容本身不合法、换成不存在或文本模型）一律是冲突。
+    // 指纹用原始值，inputs 缺省等价于 {}。
+    const fingerprint = canonicalJson([modelId ?? null, body.inputs === undefined ? {} : body.inputs]);
     const prior = idempotency.get(idempotencyKey);
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new ApiError('IDEMPOTENCY_KEY_REUSED');
       return { status: 200, body: generationView(generations.get(prior.id)) };
     }
+
+    if (typeof modelId !== 'string' || !modelId) throw new ApiError('INVALID_REQUEST', '缺少 modelId');
+    const inputs = readInputs(body);
 
     const model = findModel(modelId);
     if (!model) throw new ApiError('MODEL_NOT_FOUND');
@@ -573,7 +576,7 @@ export async function startFakeCloud(options = {}) {
     if (req.method === 'GET' && gm) return handleGetGeneration(decodeURIComponent(gm[1]), fault);
     if (is('POST', '/v1/chat/completions')) return handleChat(req, res, fault);
     if (is('POST', '/uploads')) return handleUpload(req);
-    throw Object.assign(new ApiError('INVALID_REQUEST', '未知接口'), { http: 404 });
+    throw new ApiError('NOT_FOUND');
   }
 
   const server = createServer(async (req, res) => {

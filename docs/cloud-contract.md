@@ -15,7 +15,7 @@
 - **所有 ID（用户、任务）都是不透明字符串。** 云端可以把内部整数 ID 转成十进制字符串返回，客户端不得解析、比较大小或做算术，只原样保存和回传。
 - 积分是整数。余额、价格、扣费都在云端结算，客户端只展示。
 - 时间用 RFC 3339（UTC）。
-- 客户端不自动重试。是否重试由调用方看错误体的 `retryable` 决定。
+- 应用层不做重试。是否重试由调用方看错误体的 `retryable` 决定。注意连接层：Go 的 `net/http` 在复用的空闲连接被对端关闭时，会把带 `Idempotency-Key` 请求头的请求自动重发一次（同样的键、同样的请求体）。这对生成提交是安全的，因为同键同内容返回同一任务；所以云端必须按幂等键去重，不能假设一次调用只会到达一次。没有幂等键的请求（例如流式对话）不会被连接层重发。
 - 客户端不跟随重定向。契约里除了登录页的 302 之外没有任何重定向，收到 3xx 按错误处理。
 
 ### 错误体
@@ -28,7 +28,7 @@
 
 | 字段 | 含义 |
 |---|---|
-| `error.code` | 错误码，见下表，大写下划线，客户端按它分支 |
+| `error.code` | 错误码，见下表，只含大写字母、数字、下划线，不超过 64 个字符，客户端按它分支。形状不符的码，客户端当 `UNKNOWN_ERROR`（不原样进入错误文本） |
 | `error.message` | 给人看的说明，不含令牌 |
 | `error.retryable` | 原样重试同一请求是否可能成功 |
 | `error.requestId` | 可选。排障用，与响应头 `X-Request-ID` 同值 |
@@ -45,6 +45,7 @@
 | `INSUFFICIENT_BALANCE` | 400 | false | 可用余额不足，没有冻结 |
 | `MODEL_NOT_FOUND` | 404 | false | 模型不存在或未对桌面端开放 |
 | `GENERATION_NOT_FOUND` | 404 | false | 任务不存在，或不属于当前用户 |
+| `NOT_FOUND` | 404 | false | 路径不存在（未知接口） |
 | `INVALID_REQUEST` | 400 | false | 参数缺失或格式错误 |
 | `CODE_INVALID` | 400 | false | 授权码未知、已用过、回调地址不符或 PKCE 校验失败 |
 | `FILE_TOO_LARGE` | 413 | false | 上传文件超过大小上限 |
@@ -54,7 +55,7 @@
 | `UPSTREAM_FAILED` | 502 | true | 上游模型服务出错。已冻结的积分会退回 |
 | `UPSTREAM_UNAVAILABLE` | 503 | true | 上游或云端暂时不可用 |
 
-新增错误码只加不改。客户端遇到不认识的错误码，按 HTTP 状态码和 `retryable` 处理。响应不是上面的错误体时（网关错误页等），客户端按 HTTP 状态码归类：401 当 `TOKEN_INVALID`，429 当 `RATE_LIMITED`，502 当 `UPSTREAM_FAILED`，503、504 当 `UPSTREAM_UNAVAILABLE`，其余 5xx 当 `UPSTREAM_FAILED`，413 当 `FILE_TOO_LARGE`，400 当 `INVALID_REQUEST`，别的（402、403、404 等）当 `UNKNOWN_ERROR`，不回显响应内容。
+未知路径返回 404 `NOT_FOUND`。新增错误码只加不改。客户端遇到不认识的错误码，按 HTTP 状态码和 `retryable` 处理。响应不是上面的错误体时（网关错误页等），客户端按 HTTP 状态码归类：401 当 `TOKEN_INVALID`，429 当 `RATE_LIMITED`，502 当 `UPSTREAM_FAILED`，503、504 当 `UPSTREAM_UNAVAILABLE`，其余 5xx 当 `UPSTREAM_FAILED`，413 当 `FILE_TOO_LARGE`，400 当 `INVALID_REQUEST`，别的（402、403、404 等）当 `UNKNOWN_ERROR`，不回显响应内容。
 
 <!-- example:error.token_invalid -->
 ```json

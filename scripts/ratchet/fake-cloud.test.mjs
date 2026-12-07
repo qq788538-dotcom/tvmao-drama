@@ -148,9 +148,10 @@ test('契约里的错误码表与假云端一致', () => {
   const table = Object.fromEntries(rows.map(([c, s, r]) => [c, [s, r]]));
   assert.deepEqual(Object.keys(table).sort(), [
     'AUDIENCE_DENIED', 'CODE_INVALID', 'FILE_TOO_LARGE', 'GENERATION_NOT_FOUND', 'IDEMPOTENCY_IN_PROGRESS', 'IDEMPOTENCY_KEY_REUSED',
-    'INSUFFICIENT_BALANCE', 'INVALID_REQUEST', 'MODEL_NOT_FOUND', 'RATE_LIMITED', 'TOKEN_EXPIRED', 'TOKEN_INVALID', 'TOKEN_REVOKED',
+    'INSUFFICIENT_BALANCE', 'INVALID_REQUEST', 'MODEL_NOT_FOUND', 'NOT_FOUND', 'RATE_LIMITED', 'TOKEN_EXPIRED', 'TOKEN_INVALID', 'TOKEN_REVOKED',
     'UPSTREAM_FAILED', 'UPSTREAM_UNAVAILABLE',
   ]);
+  assert.deepEqual(table.NOT_FOUND, [404, false]);
   assert.deepEqual(table.INSUFFICIENT_BALANCE, [400, false]);
   assert.deepEqual(table.IDEMPOTENCY_IN_PROGRESS, [409, true]);
   assert.deepEqual(table.RATE_LIMITED, [429, true]);
@@ -191,6 +192,17 @@ test('授权码只认登录页签发的，一次有效（兑换失败也作废�
 
   await errCode(await d.call('POST', '/auth/exchange', { body: ex('auth.exchange.request') }), 400, 'CODE_INVALID');
   await errCode(await d.call('POST', '/auth/exchange', { body: { ...ex('auth.exchange.request'), code: 'anything-non-empty' } }), 400, 'CODE_INVALID');
+});
+
+test('授权码作废：带着已签发的码，字段校验失败（codeVerifier 为空等）也作废，补齐后不能再换', async () => {
+  for (const missing of ['codeVerifier', 'state', 'redirectUri']) {
+    const c = await d.issueCode();
+    await errCode(await d.exchange(c, { [missing]: '' }), 400, 'INVALID_REQUEST');
+    await errCode(await d.exchange(c), 400, 'CODE_INVALID');
+  }
+  const c = await d.issueCode();
+  await errCode(await d.exchange(c, { codeVerifier: 123 }), 400, 'INVALID_REQUEST');
+  await errCode(await d.exchange(c), 400, 'CODE_INVALID');
 });
 
 test('回跳地址：显式 :80 放行；userinfo、仿冒主机、https、javascript: 都拒绝', async () => {
@@ -347,6 +359,28 @@ test('generations 幂等：同键同内容返回同一任务且不重复冻结�
   assert.equal(await d.balance(token), b1, '冲突不扣费');
 });
 
+test('generations 幂等：同键内容已变且新内容本身不合法，仍先返回 409，不是 400', async () => {
+  const token = await d.login();
+  const first = await d.submit(token, { modelId: 'fake-image', inputs: { prompt: 'cat' } }, { key: 'idem-first' });
+  assert.equal(first.status, 200);
+  const b0 = await d.balance(token);
+  const changed = [
+    { modelId: 'fake-image', inputs: [] },
+    { modelId: 'fake-image', inputs: null },
+    { modelId: 'fake-image', inputs: 'x' },
+    { modelId: '', inputs: { prompt: 'cat' } },
+    { modelId: 7, inputs: { prompt: 'cat' } },
+    { inputs: { prompt: 'cat' } },
+  ];
+  for (const body of changed) {
+    await errCode(await d.submit(token, body, { key: 'idem-first' }), 409, 'IDEMPOTENCY_KEY_REUSED');
+  }
+  assert.equal(await d.balance(token), b0, '冲突不扣费');
+  // 没有用过的键，同样的坏内容仍然是 400
+  await errCode(await d.submit(token, { modelId: 'fake-image', inputs: [] }, { key: 'idem-fresh' }), 400, 'INVALID_REQUEST');
+  await errCode(await d.submit(token, { modelId: '', inputs: {} }, { key: 'idem-fresh' }), 400, 'INVALID_REQUEST');
+});
+
 test('generations 幂等：缺请求头 400；放在请求体里不算；仍在处理返回可重试的 409', async () => {
   const token = await d.login();
   const body = { modelId: 'fake-image', inputs: {} };
@@ -369,6 +403,12 @@ test('generations：未知模型、文本模型、坏 inputs 都被拒绝，任�
   const noInputs = await d.submit(token, { modelId: 'fake-image' });
   assert.equal(noInputs.status, 200, 'inputs 缺省等价于 {}');
   await errCode(await d.call('GET', '/generations/missing', { token }), 404, 'GENERATION_NOT_FOUND');
+});
+
+test('未知路径：404 NOT_FOUND，与契约错误表一致', async () => {
+  const token = await d.login();
+  await errCode(await d.call('GET', '/unknown', { token }), 404, 'NOT_FOUND');
+  await errCode(await d.call('POST', '/generations/x/y', { token }), 404, 'NOT_FOUND');
 });
 
 test('故障：余额不足（注入与自然耗尽）返回 400 INSUFFICIENT_BALANCE，都不冻结', async () => {
