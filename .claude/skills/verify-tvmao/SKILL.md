@@ -85,6 +85,27 @@ node scripts/ratchet/browser-smoke.mjs --task <任务号> --sub doctor     # 前
 
 有任务书（`.ratchet/briefs/<任务号>.md`）时，收尾之后按 ratchet-report skill 写回传书并跑 `check-report`；没有任务书（临时自查）就只停实例。
 
+## 6. 假云端：验证实例的云端
+
+桌面端的云端（登录、模型接口）约定在 [docs/cloud-contract.md](../../../docs/cloud-contract.md)。验证时用本机假云端，不连真实云端，也不花钱。
+
+```sh
+FC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ratchet-fake-cloud.XXXXXX")   # 每次运行一个唯一目录，不用固定的 /tmp 路径
+node scripts/ratchet/fake-cloud.mjs --log "${FC_DIR}/requests.log" > "${FC_DIR}/stdout.txt" &   # 后台跑
+sleep 1 && cat "${FC_DIR}/stdout.txt"
+# fake cloud listening on http://127.0.0.1:<端口>
+# request log: <路径>
+export MIAOJU_CLOUD_ORIGIN=http://127.0.0.1:<端口>   # 在起 browser-mode.mjs 之前设
+```
+
+- **不设 `MIAOJU_CLOUD_ORIGIN` 不起验证实例。** 起 `browser-mode.mjs` 之前先确认它指向本机假云端（`http://127.0.0.1:…`），设成别的地址就可能碰到真实云端。sidecar 从 `browser-mode.mjs` 继承环境变量。注意：sidecar 目前还没有接入 `server/internal/cloud`，现在设不设这个变量都不改变 sidecar 的行为；等某个 PR 把它接进去之后，没设变量时 sidecar 才会报「未配置云端」。`browser-mode.mjs` 本身也不检查这个变量（不在本 skill 的可写范围），所以这条现在靠验证者自觉。
+- 登录页自动放行，授权码一次有效，PKCE 和回调地址都校验。手工拿令牌：先 `GET /api/v1/desktop/auth/login?redirect_uri=http://127.0.0.1:<端口>/cb&state=<s>&code_challenge=<base64url(sha256(verifier))>&code_challenge_method=S256`，从 302 的 `Location` 里取 `code`，再 `POST /api/v1/desktop/auth/exchange`，body 是四个字符串字段 `code`、`state`、`redirectUri`、`codeVerifier` 的 JSON（有效示例见契约 `auth.exchange.request`，例如 `{"code":"<上一步取到的 code>","state":"<s>","redirectUri":"http://127.0.0.1:<端口>/cb","codeVerifier":"<verifier>"}`，尖括号处换成真实值；`redirectUri` 要与登录时一字不差），响应里的 `accessToken` 就是令牌。没经登录页签发的码、用过的码都返回 `CODE_INVALID`。
+- 余额从 1000 起，图 10、视频 100、音频 20、对话 1。生成返回假云端自己托管的极小固定产物。视频是占位字节，不能播放。
+- 故障注入有两种：请求加查询参数 `?fault=<名字>`（只对这一个请求），或者启动参数 `--fault <名字>`（对之后所有受影响的请求生效；sidecar 经 `cloud.Client` 发的请求带不了查询参数，用这个）。名字是 `insufficient_balance`、`upstream_error`、`token_expired`、`stuck`、`idempotency_in_progress`、`stream_abort`，语义见契约文档末节。要造过期令牌可以用 `--token-ttl-ms 0`。
+- 请求日志（启动时打印的路径）只记时间、方法、路径、状态码、耗时、故障名，不记令牌和请求体；上传文件的下载路径是凭据，日志里是 `/tmp/up_<redacted>`。把「日志里搜不到令牌」的 grep 结果也放进证据。
+- 收尾：`kill -INT` 假云端进程。证据目录保留。
+- 本节只覆盖假云端本身。sidecar 接入云端之后的功能验证，写进对应功能的功能图。
+
 ## 已知边界
 
 - 浏览器验证模式只替代了“取端口和 token”；数据目录切换、系统对话框、打开外链等壳功能测不了，这部分要在 macOS 桌面端人工看。
