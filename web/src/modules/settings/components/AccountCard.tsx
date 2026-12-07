@@ -23,10 +23,17 @@ function formatTime(iso?: string): string {
 export function AccountCard() {
   const { message } = AntApp.useApp();
   const qc = useQueryClient();
-  // 退出和发起登录会让所有在途的账号查询作废：epoch 变了，迟到的旧响应就不许写进缓存，
-  // 否则退出后卡片会被一个更早发出的查询盖回「已登录」。
+  // 退出和发起登录进行期间不发起账号查询；mutation 开始和结束时 epoch 各加一，期间启动的任何查询
+  // （窗口焦点、别处触发的刷新）拿到的都是旧状态，迟到返回也不许写进缓存，否则退出后卡片会被盖回旧邮箱。
   const epoch = useRef(0);
-  const invalidateInFlight = () => {
+  const mutating = useRef(0);
+  const begin = () => {
+    mutating.current += 1;
+    epoch.current += 1;
+    void qc.cancelQueries({ queryKey: ['account'] });
+  };
+  const end = () => {
+    mutating.current -= 1;
     epoch.current += 1;
     void qc.cancelQueries({ queryKey: ['account'] });
   };
@@ -38,17 +45,22 @@ export function AccountCard() {
       if (mine !== epoch.current) return qc.getQueryData<AccountView>(['account']) ?? v;
       return v;
     },
-    refetchInterval: (q) => accountRefetchInterval(q.state.data),
+    refetchInterval: (q) => (mutating.current > 0 ? false : accountRefetchInterval(q.state.data)),
     refetchIntervalInBackground: true,
     retry: false,
+    // 请求发往本机 sidecar，不依赖外网：系统报告离线时也照常发，连不上云端由 sidecar 判断并回报。
+    networkMode: 'always',
   });
   const refresh = () => qc.invalidateQueries({ queryKey: ['account'] });
+  const fetchNow = () => {
+    if (mutating.current === 0) void account.refetch();
+  };
 
   // 回到喵剧（窗口获得焦点、页面变为可见）时立刻查一次：用户刚在浏览器里登录完，不用等下一次轮询。
-  const refetchNow = useRef(account.refetch);
-  refetchNow.current = account.refetch;
+  const refetchNow = useRef(fetchNow);
+  refetchNow.current = fetchNow;
   useEffect(() => {
-    const onFocus = () => void refetchNow.current();
+    const onFocus = () => refetchNow.current();
     const onVisible = () => {
       if (document.visibilityState === 'visible') onFocus();
     };
@@ -61,19 +73,33 @@ export function AccountCard() {
   }, []);
 
   const login = useMutation({
-    onMutate: invalidateInFlight,
+    networkMode: 'always',
+    onMutate: begin,
     mutationFn: async () => {
       const { loginUrl } = await startLogin();
       await openExternal(loginUrl);
     },
-    onSuccess: refresh,
-    onError: () => void refresh(),
+    onSuccess: () => {
+      end();
+      return refresh();
+    },
+    onError: () => {
+      end();
+      return refresh();
+    },
   });
   const signOut = useMutation({
-    onMutate: invalidateInFlight,
+    networkMode: 'always',
+    onMutate: begin,
     mutationFn: logout,
-    onSuccess: (v) => qc.setQueryData(['account'], v),
-    onError: (e) => message.error(errorText(e)),
+    onSuccess: (v) => {
+      end();
+      qc.setQueryData(['account'], v);
+    },
+    onError: (e) => {
+      end();
+      message.error(errorText(e));
+    },
   });
 
   const v = account.data;
@@ -85,7 +111,7 @@ export function AccountCard() {
         showIcon
         message="读取账号状态失败"
         description={errorText(account.error)}
-        action={<Button size="small" onClick={() => void account.refetch()}>重试</Button>}
+        action={<Button size="small" onClick={fetchNow}>重试</Button>}
       />
     );
   } else if (!v) {

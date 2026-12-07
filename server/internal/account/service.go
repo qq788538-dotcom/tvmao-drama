@@ -85,20 +85,60 @@ func New(store Store, port int, now func() time.Time) *Service {
 	return s
 }
 
-// NormalizeOrigin 把云端地址规范成 scheme://host[:port]（小写、无末尾斜杠），不合法返回空串。
+// NormalizeOrigin 是云端地址唯一的规范化：会话绑定的比较、登录前的探测、传给 cloud.NewClient 的地址都用它的结果，
+// 所以「比较时认为相同」就是「实际连到同一个主机和端口」。
+// 规则：用 net/url 解析；scheme 和主机小写；去掉与 scheme 对应的默认端口（http 80、https 443）；去尾斜杠；
+// IPv6 字面量保留方括号。主机名只接受 ASCII，不做国际化域名转换，含非 ASCII 字符（包括百分号编码）的一律不合法，
+// 否则两个不同的写法可能小写后相同、实际连接时却是不同的主机。
+// 不能带路径、查询串、片段、用户名密码（与 cloud 包一致）。不合法返回空串。
 func NormalizeOrigin(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "?#") {
 		return ""
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.User != nil {
+		return ""
+	}
+	if strings.Trim(u.Path, "/") != "" {
+		return ""
+	}
+	host := u.Hostname() // 先校验再小写：strings.ToLower 会把 İ 变成 i，校验必须看原文
+	if host == "" || strings.ContainsRune(host, '%') {
+		return ""
+	}
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c < 0x21 || c > 0x7e {
+			return ""
+		}
+	}
+	host = strings.ToLower(host)
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	out := u.Scheme + "://" + host
+	if ps := u.Port(); ps != "" {
+		port, err := strconv.Atoi(ps)
+		if err != nil || port < 1 || port > 65535 {
+			return ""
+		}
+		if !(u.Scheme == "http" && port == 80) && !(u.Scheme == "https" && port == 443) {
+			out += ":" + strconv.Itoa(port)
+		}
+	}
+	return out
 }
 
 // Wire 用 sidecar 的数据库、监听端口和环境变量 MIAOJU_CLOUD_ORIGIN 构造生产用的服务。
 // 云端地址不合法时只记日志并按未配置处理，应用其余功能照常。
 func Wire(conn *sql.DB, port int) *Service {
 	s := New(NewSQLStore(conn), port, nil)
-	origin := cloud.OriginFromEnv()
+	// 先规范化，再用同一个结果构造云端客户端、做会话比较、做探测。
+	raw := cloud.OriginFromEnv()
+	origin := NormalizeOrigin(raw)
+	if raw != "" && origin == "" {
+		log.Printf("云端地址不可用（需要 ASCII 主机名的 http(s) 地址，不带路径、查询串、用户名密码），按未配置处理")
+	}
 	c, err := cloud.NewClient(cloud.Options{Origin: origin, Token: s.Token})
 	if err != nil {
 		log.Printf("云端地址不可用，按未配置处理: %v", err)
@@ -106,7 +146,7 @@ func Wire(conn *sql.DB, port int) *Service {
 		c, _ = cloud.NewClient(cloud.Options{Token: s.Token})
 	}
 	s.SetCloud(c)
-	s.SetOrigin(NormalizeOrigin(origin))
+	s.SetOrigin(origin)
 	if s.origin != "" {
 		s.probe = httpProbe(s.origin)
 	}
@@ -186,7 +226,7 @@ func (s *Service) apply(ev Event) (State, error) {
 			}
 			if !s.dropFailLogged {
 				s.dropFailLogged = true
-				log.Printf("会话已在内存中作废，但从库里删除失败（下次启动会再清）: %v", err)
+				log.Printf("会话已在内存中作废，但从库里删除失败。库里的记录会留到下一次成功删除；若重启时它未到期且云端地址相同，会被恢复成已登录: %v", err)
 			}
 			s.state = next
 			s.noteLocked(prev, next, ev)
