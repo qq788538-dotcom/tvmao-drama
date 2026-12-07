@@ -15,7 +15,7 @@
 - **所有 ID（用户、任务）都是不透明字符串。** 云端可以把内部整数 ID 转成十进制字符串返回，客户端不得解析、比较大小或做算术，只原样保存和回传。
 - 积分是整数。余额、价格、扣费都在云端结算，客户端只展示。
 - 时间用 RFC 3339（UTC）。
-- 应用层不做重试。是否重试由调用方看错误体的 `retryable` 决定。注意连接层：Go 的 `net/http` 在复用的空闲连接被对端关闭时，会把带 `Idempotency-Key` 请求头的请求自动重发一次（同样的键、同样的请求体）。这对生成提交是安全的，因为同键同内容返回同一任务；所以云端必须按幂等键去重，不能假设一次调用只会到达一次。没有幂等键的请求（例如流式对话）不会被连接层重发。
+- 应用层不做重试，是否重试由调用方看错误体的 `retryable` 决定。连接层要分开说：Go 的 `net/http` 在复用的空闲连接被对端关闭时，会自动重发幂等请求，也就是 GET，以及带 `Idempotency-Key` 请求头的 POST（同样的键、同样的请求体）。所以云端必须按幂等键去重，不能假设一次调用只会到达一次。不带幂等键的 POST（估价、对话、上传、换令牌）在云端已经收到请求之后不会被连接层重发。
 - 客户端不跟随重定向。契约里除了登录页的 302 之外没有任何重定向，收到 3xx 按错误处理。
 
 ### 错误体
@@ -28,7 +28,7 @@
 
 | 字段 | 含义 |
 |---|---|
-| `error.code` | 错误码，见下表，只含大写字母、数字、下划线，不超过 64 个字符，客户端按它分支。形状不符的码，客户端当 `UNKNOWN_ERROR`（不原样进入错误文本） |
+| `error.code` | 错误码，见下表，只含大写字母、数字、下划线，不超过 64 个字符，客户端按它分支。缺失、为空、不是字符串或形状不符时，客户端当 `UNKNOWN_ERROR`（不原样进入错误文本），HTTP 状态码和 `retryable` 照云端给的 |
 | `error.message` | 给人看的说明，不含令牌 |
 | `error.retryable` | 原样重试同一请求是否可能成功 |
 | `error.requestId` | 可选。排障用，与响应头 `X-Request-ID` 同值 |
@@ -55,7 +55,7 @@
 | `UPSTREAM_FAILED` | 502 | true | 上游模型服务出错。已冻结的积分会退回 |
 | `UPSTREAM_UNAVAILABLE` | 503 | true | 上游或云端暂时不可用 |
 
-未知路径返回 404 `NOT_FOUND`。新增错误码只加不改。客户端遇到不认识的错误码，按 HTTP 状态码和 `retryable` 处理。响应不是上面的错误体时（网关错误页等），客户端按 HTTP 状态码归类：401 当 `TOKEN_INVALID`，429 当 `RATE_LIMITED`，502 当 `UPSTREAM_FAILED`，503、504 当 `UPSTREAM_UNAVAILABLE`，其余 5xx 当 `UPSTREAM_FAILED`，413 当 `FILE_TOO_LARGE`，400 当 `INVALID_REQUEST`，别的（402、403、404 等）当 `UNKNOWN_ERROR`，不回显响应内容。
+未知路径一律返回 404 `NOT_FOUND`，包括 `/api/v1/desktop/` 之外的路径。`/api/v1/desktop/` 之下的接口先鉴权：令牌缺失或无效时，未知路径和已知路径一样先得 401，令牌有效才得 404；前缀之外的路径不看令牌，直接 404。新增错误码只加不改。客户端遇到不认识的错误码，按 HTTP 状态码和 `retryable` 处理。响应是合法 JSON 且带 `error` 对象时就算契约错误体，`code` 有问题也不再按状态码推断（见上表）。响应不是契约错误体时（非 JSON，或没有 `error` 对象，例如网关错误页），客户端按 HTTP 状态码归类：401 当 `TOKEN_INVALID`，429 当 `RATE_LIMITED`，502 当 `UPSTREAM_FAILED`，503、504 当 `UPSTREAM_UNAVAILABLE`，其余 5xx 当 `UPSTREAM_FAILED`，413 当 `FILE_TOO_LARGE`，400 当 `INVALID_REQUEST`，别的（402、403、404 等）当 `UNKNOWN_ERROR`，不回显响应内容。
 
 <!-- example:error.token_invalid -->
 ```json

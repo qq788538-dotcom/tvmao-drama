@@ -552,7 +552,7 @@ export async function startFakeCloud(options = {}) {
 
   async function route(req, res, url, fault) {
     if (req.method === 'GET' && serveStatic(url, res)) return null;
-    if (!url.pathname.startsWith(`${API}/`)) throw Object.assign(new ApiError('INVALID_REQUEST', '未知路径'), { http: 404 });
+    if (!url.pathname.startsWith(`${API}/`)) throw new ApiError('NOT_FOUND');
     const path = url.pathname.slice(API.length);
     const is = (method, p) => req.method === method && path === p;
 

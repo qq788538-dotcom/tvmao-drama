@@ -89,6 +89,106 @@ func TestErrorCodeShapeWhitelist(t *testing.T) {
 	}
 }
 
+// 错误体是合法 JSON 且带 error 对象时，code 为空、缺失或类型不符一律归 UNKNOWN_ERROR，保留状态码和 retryable；
+// 只有响应体不是契约错误体（非 JSON、没有 error 对象）时才按状态码推断。
+func TestErrorBodyWithoutUsableCode(t *testing.T) {
+	cases := []struct {
+		name, body string
+		status     int
+		wantCode   string
+		wantRetry  bool
+	}{
+		{"显式空 code", `{"error":{"code":"","message":"m","retryable":true}}`, 401, CodeUnknownError, true},
+		{"缺 code", `{"error":{"message":"m","retryable":true}}`, 401, CodeUnknownError, true},
+		{"code 是 null", `{"error":{"code":null,"message":"m","retryable":true}}`, 401, CodeUnknownError, true},
+		{"空的 error 对象", `{"error":{}}`, 401, CodeUnknownError, false},
+		{"code 不是字符串", `{"error":{"code":42,"message":"m","retryable":true}}`, 401, CodeUnknownError, true},
+		{"非 JSON", `<html>bad gateway</html>`, 401, CodeTokenInvalid, false},
+		{"非 JSON 的 503", `<html>down</html>`, 503, CodeUpstreamUnavailable, true},
+		{"没有 error 对象", `{"message":"x"}`, 401, CodeTokenInvalid, false},
+		{"error 是字符串", `{"error":"boom"}`, 429, CodeRateLimited, true},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, tc.status, tc.body) }))
+		_, err := newTestClient(t, srv.URL).Me(context.Background())
+		srv.Close()
+		var ae *APIError
+		if !errors.As(err, &ae) {
+			t.Errorf("%s：err = %v", tc.name, err)
+			continue
+		}
+		if ae.Code != tc.wantCode || ae.Status != tc.status || ae.Retryable != tc.wantRetry {
+			t.Errorf("%s：%+v，期望 code=%s status=%d retryable=%v", tc.name, ae, tc.wantCode, tc.status, tc.wantRetry)
+		}
+	}
+}
+
+// 在复用连接上发出请求、对端读完后不回响应直接断开。记录对端各收到几次请求。
+// 用 net.Pipe 做内存连接，不监听端口。
+func countResends(t *testing.T, call func(c *Client) error) (reqs int, err error) {
+	t.Helper()
+	var mu sync.Mutex
+	var dials int
+	serve := func(c net.Conn, idx int) {
+		defer c.Close()
+		br := bufio.NewReader(c)
+		for {
+			req, rerr := http.ReadRequest(br)
+			if rerr != nil {
+				return
+			}
+			b, _ := io.ReadAll(req.Body)
+			_ = b
+			if req.URL.Path == "/api/v1/desktop/models" {
+				body := `{"models":[]}`
+				fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				continue
+			}
+			mu.Lock()
+			reqs++
+			mu.Unlock()
+			if idx == 1 {
+				return // 读完整个请求，响应头发出前断开
+			}
+			body := `{"id":"1001","email":"a@b.test","balanceCredits":990,"modelId":"m1","credits":10}`
+			fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		}
+	}
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		cc, sc := net.Pipe()
+		mu.Lock()
+		dials++
+		idx := dials
+		mu.Unlock()
+		go serve(sc, idx)
+		return cc, nil
+	}}
+	defer tr.CloseIdleConnections()
+	c := newTestClient(t, "http://cloud.test", func(o *Options) { o.HTTPClient = &http.Client{Transport: tr} })
+	if _, merr := c.Models(context.Background()); merr != nil { // 先建立一条可复用的连接
+		t.Fatal(merr)
+	}
+	err = call(c)
+	mu.Lock()
+	defer mu.Unlock()
+	return reqs, err
+}
+
+// 刻画 net/http 的实际行为：复用连接被对端关闭时，GET 会被连接层重发，不带幂等键的 POST 不会。
+func TestConnectionLevelResendByMethod(t *testing.T) {
+	reqs, err := countResends(t, func(c *Client) error { _, err := c.Me(context.Background()); return err })
+	if err != nil || reqs != 2 {
+		t.Errorf("无键 GET：对端收到 %d 个请求，err = %v，期望 2 个且成功", reqs, err)
+	}
+	reqs, err = countResends(t, func(c *Client) error {
+		_, err := c.Estimate(context.Background(), EstimateRequest{ModelID: "m1", Inputs: map[string]any{"prompt": "cat"}})
+		return err
+	})
+	if err == nil || reqs != 1 {
+		t.Errorf("无键 POST：对端收到 %d 个请求，err = %v，期望 1 个且返回网络错误", reqs, err)
+	}
+}
+
 type postRecord struct {
 	idemHeader, body string
 }

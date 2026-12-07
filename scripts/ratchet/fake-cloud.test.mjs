@@ -405,10 +405,19 @@ test('generations：未知模型、文本模型、坏 inputs 都被拒绝，任�
   await errCode(await d.call('GET', '/generations/missing', { token }), 404, 'GENERATION_NOT_FOUND');
 });
 
-test('未知路径：404 NOT_FOUND，与契约错误表一致', async () => {
+test('未知路径：任何未匹配路径都是 404 NOT_FOUND；前缀内先鉴权（无令牌 401），前缀外不看令牌', async () => {
   const token = await d.login();
   await errCode(await d.call('GET', '/unknown', { token }), 404, 'NOT_FOUND');
   await errCode(await d.call('POST', '/generations/x/y', { token }), 404, 'NOT_FOUND');
+  for (const url of ['/api/v1/desktop', '/unknown', '/', '/api/v1', '/api/v1/other/me']) {
+    for (const headers of [{}, { authorization: `Bearer ${token}` }]) {
+      await errCode(await fetch(d.origin + url, { headers, redirect: 'manual' }), 404, 'NOT_FOUND');
+    }
+  }
+  await errCode(await d.call('GET', '/', { token }), 404, 'NOT_FOUND');
+  await expectError(await d.call('GET', '/'), 401, 'error.token_invalid');
+  await expectError(await d.call('GET', '/unknown'), 401, 'error.token_invalid');
+  await expectError(await d.call('GET', '/unknown', { token: 'web_sometoken' }), 401, 'error.token_invalid');
 });
 
 test('故障：余额不足（注入与自然耗尽）返回 400 INSUFFICIENT_BALANCE，都不冻结', async () => {

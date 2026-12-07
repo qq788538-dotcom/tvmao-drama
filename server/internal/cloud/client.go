@@ -461,7 +461,8 @@ func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r
 
 // ChatBaseURL 给 OpenAI 兼容客户端用：返回 base URL（已含 /api/v1/desktop/v1）和当前令牌，
 // 令牌当作 API key，对话请求由 OpenAI 兼容客户端自己发。这里不发请求，所以没有 401。
-// 对话没有幂等键，流中途断开按网络错误处理，不要自动重试（也不会被连接层重发）。
+// 对话没有幂等键，流中途断开按网络错误处理，不要自动重试。请求由调用方的 OpenAI 兼容客户端发出，
+// 连接层怎么重发取决于它用的 Transport；Go 的 net/http 不会重发云端已收到的无键 POST。
 func (c *Client) ChatBaseURL(ctx context.Context) (baseURL, token string, err error) {
 	if c.origin == "" {
 		return "", "", ErrNotConfigured
@@ -594,24 +595,21 @@ func wrapTransportError(err error) error {
 }
 
 func parseAPIError(status int, data []byte) error {
-	var body struct {
-		Error struct {
-			Code      string `json:"code"`
-			Message   string `json:"message"`
-			Retryable bool   `json:"retryable"`
-			RequestID string `json:"requestId"`
-		} `json:"error"`
-	}
 	ae := &APIError{Status: status}
-	if json.Unmarshal(data, &body) == nil && body.Error.Code != "" {
-		ae.Code = body.Error.Code
-		if !codeShape.MatchString(ae.Code) {
+	// 合法 JSON 且带 error 对象就是契约错误体：code 缺失、为空或形状不符一律 UNKNOWN_ERROR，状态码和 retryable 照云端给的
+	var body struct {
+		Error map[string]json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(data, &body) == nil && body.Error != nil {
+		ae.Code = CodeUnknownError
+		var code string
+		if json.Unmarshal(body.Error["code"], &code) == nil && codeShape.MatchString(code) {
 			// 云端给的码会进入 Error() 和日志，形状不对的不原样放行
-			ae.Code = CodeUnknownError
+			ae.Code = code
 		}
-		ae.Message = body.Error.Message
-		ae.Retryable = body.Error.Retryable
-		ae.RequestID = body.Error.RequestID
+		_ = json.Unmarshal(body.Error["message"], &ae.Message)
+		_ = json.Unmarshal(body.Error["retryable"], &ae.Retryable)
+		_ = json.Unmarshal(body.Error["requestId"], &ae.RequestID)
 		return ae
 	}
 	// 不是统一错误体（网关错误页、云端现有接口的字符串 error 等）：按状态码归类，不回显响应内容

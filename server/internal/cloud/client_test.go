@@ -615,7 +615,6 @@ func TestNonStandardErrorBody(t *testing.T) {
 		{403, "no SECRET-PAGE", CodeUnknownError, false},
 		{404, "", CodeUnknownError, false},
 		{402, `{"error":"积分不足 SECRET-PAGE"}`, CodeUnknownError, false}, // 云端现有接口的字符串 error 外壳
-		{400, `{"error":{"message":"没有 code SECRET-PAGE"}}`, CodeInvalidRequest, false},
 	}
 	for _, tc := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, tc.status, tc.body) }))
