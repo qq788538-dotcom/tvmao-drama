@@ -85,6 +85,26 @@ node scripts/ratchet/browser-smoke.mjs --task <任务号> --sub doctor     # 前
 
 有任务书（`.ratchet/briefs/<任务号>.md`）时，收尾之后按 ratchet-report skill 写回传书并跑 `check-report`；没有任务书（临时自查）就只停实例。
 
+## 6. 假云端：验证实例的云端
+
+桌面端的云端（登录、模型接口）约定在 [docs/cloud-contract.md](../../../docs/cloud-contract.md)。验证时用本机假云端，不连真实云端，也不花钱。
+
+```sh
+node scripts/ratchet/fake-cloud.mjs > /tmp/ratchet-fake-cloud.out &   # 后台跑
+sleep 1 && cat /tmp/ratchet-fake-cloud.out
+# fake cloud listening on http://127.0.0.1:<端口>
+# request log: <路径>
+export MIAOJU_CLOUD_ORIGIN=http://127.0.0.1:<端口>   # 在起 browser-mode.mjs 之前设
+```
+
+- **不设 `MIAOJU_CLOUD_ORIGIN` 不起验证实例。** 起 `browser-mode.mjs` 之前先确认它指向本机假云端（`http://127.0.0.1:…`）；没设时 sidecar 会报「未配置云端」，设成别的地址就可能碰到真实云端。sidecar 从 `browser-mode.mjs` 继承环境变量。
+- 登录页自动放行：`GET /api/v1/desktop/auth/login?redirect_uri=http://127.0.0.1:<端口>/cb&state=x` 直接 302 回去。`POST /api/v1/desktop/auth/exchange` 带任意非空 `code` 和 `state` 就能换到令牌。
+- 余额从 1000 起，图 10、视频 100、音频 20、对话 1。生成返回假云端自己托管的极小固定产物。
+- 故障注入加查询参数 `?fault=insufficient_credits|upstream_error|token_expired|stuck`，语义见契约文档末节。
+- 请求日志（启动时打印的路径）只记方法、路径、状态码、耗时，不记令牌和请求体。把「日志里搜不到令牌」的 grep 结果也放进证据。
+- 收尾：`kill -INT` 假云端进程。证据目录保留。
+- 本节只覆盖假云端本身。sidecar 接入云端之后的功能验证，写进对应功能的功能图。
+
 ## 已知边界
 
 - 浏览器验证模式只替代了“取端口和 token”；数据目录切换、系统对话框、打开外链等壳功能测不了，这部分要在 macOS 桌面端人工看。
