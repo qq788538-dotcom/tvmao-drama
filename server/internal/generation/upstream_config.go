@@ -23,9 +23,17 @@ func (s *Service) upstreamCredentials(userID int64, model *models.ModelConfig) (
 		}
 		return s.upstreamKey.Resolve(userID)
 	})
-	baseDomain, apiKey, err = models.ResolveUpstream(model, global)
+	target, err := models.ResolveUpstream(model, global)
 	if err != nil {
 		return "", "", fmt.Errorf("load upstream config: %w", err)
+	}
+	switch t := target.(type) {
+	case models.CustomUpstream:
+		baseDomain, apiKey = t.BaseURL, t.APIKey
+	case models.CloudUpstream:
+		return "", "", models.ErrCloudModeUnsupported
+	default:
+		return "", "", fmt.Errorf("load upstream config: 未知的上游目标 %T", target)
 	}
 	if apiKey == "" {
 		return "", "", ErrUpstreamKeyNotConfigured

@@ -413,9 +413,20 @@ func (s *Service) execute(ctx context.Context, t *Task, cfg Config) {
 		return
 	}
 	global := models.GlobalWithKey(s.settings, func() (string, error) { return s.keys.Resolve(t.UserID) })
-	baseDomain, sk, err := models.ResolveUpstream(mcfg, global)
+	target, err := models.ResolveUpstream(mcfg, global)
 	if err != nil {
 		fail("读取上游配置失败，请稍后重试", err.Error())
+		return
+	}
+	var baseDomain, sk string
+	switch tg := target.(type) {
+	case models.CustomUpstream:
+		baseDomain, sk = tg.BaseURL, tg.APIKey
+	case models.CloudUpstream:
+		fail(models.ErrCloudModeUnsupported.Error(), "云端模式，剧本生成暂未接入云端")
+		return
+	default:
+		fail("读取上游配置失败，请稍后重试", "未知的上游目标")
 		return
 	}
 	if strings.TrimSpace(baseDomain) == "" {

@@ -46,12 +46,17 @@ func (h *modelSettingsHandler) testConnection(w nethttp.ResponseWriter, r *netht
 		m := &list[i]
 		results[i] = modelConnResult{ID: m.ID, ModelID: m.ModelID}
 		names[i] = upstreamModelName(m)
-		base, key, err := models.ResolveUpstream(m, h.d.Settings)
+		target, err := models.ResolveUpstream(m, h.d.Settings)
 		if err != nil {
-			results[i].Message = "读取上游配置失败：" + redactKey(err.Error(), key)
+			results[i].Message = "读取上游配置失败：" + redactKey(err.Error(), "")
 			continue
 		}
-		base, key = strings.TrimSpace(base), strings.TrimSpace(key)
+		custom, ok := target.(models.CustomUpstream)
+		if !ok {
+			results[i].Message = models.ErrCloudModeUnsupported.Error()
+			continue
+		}
+		base, key := strings.TrimSpace(custom.BaseURL), strings.TrimSpace(custom.APIKey)
 		if base == "" || key == "" {
 			results[i].Message = "未配置上游地址或 API Key"
 			continue

@@ -3,7 +3,10 @@ package canvasscript
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 )
 
 func runOneTask(t *testing.T, svc *Service, sk *fakeSkills) {
@@ -58,6 +61,29 @@ func TestExecuteOwnUpstreamWithTrailingV1(t *testing.T) {
 	runOneTask(t, svc, sk)
 	if m := sk.runs[0].Model; m.BaseURL != "https://own.example" {
 		t.Fatalf("应交出规范化后的根地址: %#v", m)
+	}
+}
+
+type cloudModeStore struct{ settingsStore }
+
+func (cloudModeStore) UpstreamMode() (models.ModeState, error) {
+	return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCloud}, CloudConfigured: true, CloudSignedIn: true, CloudUserID: "u-1"}, nil
+}
+
+// 云端模式下剧本生成不走云端：任务带着可读原因失败（或回到待重试），不调 skill 运行时，更不会碰任何上游。
+func TestExecuteCloudModeFailsWithSentinelMessageWithoutRunning(t *testing.T) {
+	sk := &fakeSkills{content: validCandidate}
+	svc, conn := newTestService(t, testConfig(), sk, fakeModels{upstream: map[string][2]string{testModel: {"https://own.example", "sk-own"}}})
+	svc.settings = cloudModeStore{svc.settings}
+	id := submitOne(t, svc)
+	task, _ := svc.claimOne(context.Background())
+	svc.execute(context.Background(), task, testConfig())
+	if len(sk.runs) != 0 {
+		t.Fatalf("云端模式下不应运行 skill: %d", len(sk.runs))
+	}
+	st, msg, _ := taskRow(t, conn, id)
+	if st == StatusSucceeded || !strings.Contains(msg, "云端模式") {
+		t.Fatalf("status=%s err=%q", st, msg)
 	}
 }
 

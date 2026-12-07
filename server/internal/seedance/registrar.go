@@ -56,17 +56,27 @@ func NewRegistrar(m ModelLookup, settings models.UpstreamSettings, httpClient *h
 	return &Registrar{models: m, settings: settings, http: httpClient}
 }
 
-// resolve 取模型与上游；任何一项缺失都返回 ErrModelUnavailable。
+// resolve 取模型与上游；任何一项缺失都返回 ErrModelUnavailable，云端模式返回 models.ErrCloudModeUnsupported。
 func (r *Registrar) resolve() (*models.ModelConfig, string, string, error) {
 	m, err := r.models.GetByModelID(ModelID)
 	if err != nil || m == nil || !m.Enabled {
 		return nil, "", "", ErrModelUnavailable
 	}
-	base, key, err := models.ResolveUpstream(m, r.settings)
-	if err != nil || strings.TrimSpace(base) == "" || strings.TrimSpace(key) == "" {
+	target, err := models.ResolveUpstream(m, r.settings)
+	if err != nil {
 		return nil, "", "", ErrModelUnavailable
 	}
-	return m, strings.TrimRight(base, "/"), key, nil
+	switch t := target.(type) {
+	case models.CustomUpstream:
+		if strings.TrimSpace(t.BaseURL) == "" || strings.TrimSpace(t.APIKey) == "" {
+			return nil, "", "", ErrModelUnavailable
+		}
+		return m, strings.TrimRight(t.BaseURL, "/"), t.APIKey, nil
+	case models.CloudUpstream:
+		return nil, "", "", models.ErrCloudModeUnsupported
+	default:
+		return nil, "", "", ErrModelUnavailable
+	}
 }
 
 func (r *Registrar) Configured() bool {

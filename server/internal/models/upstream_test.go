@@ -15,10 +15,23 @@ type errSettings struct{}
 
 func (errSettings) Get(string) (string, error) { return "", errors.New("boom") }
 
+// resolveCustom 取 custom 目标的地址和 Key；解析出别的目标就让测试失败。
+func resolveCustom(m *ModelConfig, g UpstreamSettings) (base, key string, err error) {
+	tgt, err := ResolveUpstream(m, g)
+	if err != nil {
+		return "", "", err
+	}
+	c, ok := tgt.(CustomUpstream)
+	if !ok {
+		return "", "", errors.New("不是 custom 目标")
+	}
+	return c.BaseURL, c.APIKey, nil
+}
+
 func TestResolveUpstreamPrefersModelWhenBothSet(t *testing.T) {
 	g := mapSettings{"base_domain": "http://global", "upstream_api_key": "sk-global"}
 	m := &ModelConfig{UpstreamBaseURL: "https://own.example", UpstreamAPIKey: "sk-own"}
-	base, key, err := ResolveUpstream(m, g)
+	base, key, err := resolveCustom(m, g)
 	if err != nil || base != "https://own.example" || key != "sk-own" {
 		t.Fatalf("got %q %q %v", base, key, err)
 	}
@@ -33,7 +46,7 @@ func TestResolveUpstreamFallsBackToGlobal(t *testing.T) {
 		"只有 Key（坏数据）": {UpstreamAPIKey: "sk-own"},
 		"空白":          {UpstreamBaseURL: "  ", UpstreamAPIKey: " "},
 	} {
-		base, key, err := ResolveUpstream(m, g)
+		base, key, err := resolveCustom(m, g)
 		if err != nil || base != "http://global" || key != "sk-global" {
 			t.Errorf("%s: got %q %q %v", name, base, key, err)
 		}
@@ -41,18 +54,18 @@ func TestResolveUpstreamFallsBackToGlobal(t *testing.T) {
 }
 
 func TestResolveUpstreamGlobalReadError(t *testing.T) {
-	if _, _, err := ResolveUpstream(&ModelConfig{}, errSettings{}); err == nil {
+	if _, _, err := resolveCustom(&ModelConfig{}, errSettings{}); err == nil {
 		t.Fatal("全局读取失败应返回错误")
 	}
 	// 模型自己配全了就不需要读全局。
-	if _, _, err := ResolveUpstream(&ModelConfig{UpstreamBaseURL: "https://a", UpstreamAPIKey: "k"}, errSettings{}); err != nil {
+	if _, _, err := resolveCustom(&ModelConfig{UpstreamBaseURL: "https://a", UpstreamAPIKey: "k"}, errSettings{}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestGlobalWithKeyOverridesOnlyKey(t *testing.T) {
 	g := GlobalWithKey(mapSettings{"base_domain": "http://global", "upstream_api_key": "sk-settings"}, func() (string, error) { return "sk-user", nil })
-	base, key, err := ResolveUpstream(nil, g)
+	base, key, err := resolveCustom(nil, g)
 	if err != nil || base != "http://global" || key != "sk-user" {
 		t.Fatalf("got %q %q %v", base, key, err)
 	}
@@ -126,11 +139,11 @@ func TestNormalizeUpstreamBaseURL(t *testing.T) {
 // 已经存下的旧值（带 /v1）在解析出口兜住：模型自己的和全局的都规范化。
 func TestResolveUpstreamNormalizesStoredBase(t *testing.T) {
 	g := mapSettings{"base_domain": "http://global/v1/", "upstream_api_key": "sk-global"}
-	if base, _, _ := ResolveUpstream(nil, g); base != "http://global" {
+	if base, _, _ := resolveCustom(nil, g); base != "http://global" {
 		t.Fatalf("全局: %q", base)
 	}
 	m := &ModelConfig{UpstreamBaseURL: "https://own.example/v1", UpstreamAPIKey: "sk-own"}
-	if base, _, _ := ResolveUpstream(m, g); base != "https://own.example" {
+	if base, _, _ := resolveCustom(m, g); base != "https://own.example" {
 		t.Fatalf("模型: %q", base)
 	}
 }
@@ -153,5 +166,31 @@ func TestUpstreamFingerprint(t *testing.T) {
 	}
 	if a == UpstreamFingerprint("https://b.example", "sk-secret-1234") {
 		t.Fatal("换地址指纹应变化")
+	}
+}
+
+func TestAnyOwnUpstream(t *testing.T) {
+	repo := NewSQLiteRepository(openTestDB(t))
+	if any, err := repo.AnyOwnUpstream(); err != nil || any {
+		t.Fatalf("空库: %v %v", any, err)
+	}
+	m, err := repo.Create(ModelConfig{Type: "image", Name: "m", ModelID: "own-m", BasePath: "/v1/x", Enabled: true, RequestTemplate: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if any, _ := repo.AnyOwnUpstream(); any {
+		t.Fatal("没配独立上游不应为真")
+	}
+	if err := repo.SetUpstream(m.ID, "https://own.example", "sk-own"); err != nil {
+		t.Fatal(err)
+	}
+	if any, _ := repo.AnyOwnUpstream(); !any {
+		t.Fatal("配了独立上游应为真")
+	}
+	if err := repo.SetUpstream(m.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if any, _ := repo.AnyOwnUpstream(); any {
+		t.Fatal("清空后应为假")
 	}
 }

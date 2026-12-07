@@ -141,3 +141,24 @@ func TestConfiguredFollowsModel(t *testing.T) {
 		t.Fatal("启用且有上游应已配置")
 	}
 }
+
+type cloudModeSettings struct{ fakeSettings }
+
+func (cloudModeSettings) UpstreamMode() (models.ModeState, error) {
+	return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCloud}, CloudConfigured: true, CloudSignedIn: true, CloudUserID: "u-1"}, nil
+}
+
+// 云端模式下合规校验不走云端：返回哨兵错误，一个请求都不发。
+func TestRegisterCloudModeReturnsSentinelWithoutRequest(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	defer srv.Close()
+	r := NewRegistrar(fakeModels{assetModel(true)},
+		cloudModeSettings{fakeSettings{models.SettingBaseDomain: srv.URL, models.SettingUpstreamAPIKey: testKey}}, nil)
+	if r.Configured() {
+		t.Fatal("云端模式下合规校验应显示未配置")
+	}
+	if _, err := r.Register(context.Background(), "https://b/a.png", AssetTypeImage); !errors.Is(err, models.ErrCloudModeUnsupported) || called {
+		t.Fatalf("err=%v called=%v", err, called)
+	}
+}

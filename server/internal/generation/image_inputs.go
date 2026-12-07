@@ -293,6 +293,10 @@ func (s *Service) applyRealPersonRefs(userID int64, model *models.ModelConfig, i
 	}
 	genKey, genBase, gerr := s.upstreamCredentials(userID, model)
 	assetKey, assetBase, aerr := s.upstreamCredentials(userID, assetModel)
+	// 云端模式：不是"上游不一致"，如实说云端暂不支持。
+	if errors.Is(gerr, models.ErrCloudModeUnsupported) || errors.Is(aerr, models.ErrCloudModeUnsupported) {
+		return nil, models.ErrCloudModeUnsupported
+	}
 	if gerr != nil || aerr != nil || models.UpstreamFingerprint(genBase, genKey) != models.UpstreamFingerprint(assetBase, assetKey) {
 		return nil, ErrVerifiedAssetUpstreamMismatch
 	}

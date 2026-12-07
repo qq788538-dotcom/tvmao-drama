@@ -310,9 +310,18 @@ func buildModelForUser(ctx context.Context, userID int64, role string, deps Plan
 		}
 		return deps.UpstreamKey.Resolve(userID)
 	})
-	baseDomain, apiKey, err := models.ResolveUpstream(mcfg, global)
+	target, err := models.ResolveUpstream(mcfg, global)
 	if err != nil {
 		return nil, nil, noBilling, fmt.Errorf("%s backbone: read upstream config: %w", role, err)
+	}
+	var baseDomain, apiKey string
+	switch t := target.(type) {
+	case models.CustomUpstream:
+		baseDomain, apiKey = t.BaseURL, t.APIKey
+	case models.CloudUpstream:
+		return nil, nil, noBilling, fmt.Errorf("%s backbone: %w", role, models.ErrCloudModeUnsupported)
+	default:
+		return nil, nil, noBilling, fmt.Errorf("%s backbone: 未知的上游目标 %T", role, target)
 	}
 	if baseDomain == "" {
 		return nil, nil, noBilling, fmt.Errorf("%s backbone: base_domain is not configured", role)
