@@ -30,11 +30,9 @@ import {
 import { useRef } from 'react';
 import { App as AntApp } from 'antd';
 import { extFromUrl, saveMediaToDisk, saveWithFeedback } from '@/shared/saveToDisk';
-import { useQuery } from '@tanstack/react-query';
-import { listRuntimeModels } from '@/shared/api';
 import { executeAudioSeparate } from './audiosep/executeAudioSeparate';
 import { useCanvasStore } from '../store';
-import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 import { spawnPostprocessNode } from './useMediaNodeMenu';
 import { VideoTrimBar } from './trim/VideoTrimBar';
 import { isTrimSupported } from './trim/videoTrim';
@@ -130,12 +128,7 @@ export function VideoActionsBar({
   // 前置条件是模型中心配了对应 id——与 GenVideoNode 同 queryKey 共享一份
   // 模型目录缓存,不随节点选中反复打请求。
   const gate = useUpstreamGate();
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 300_000,
-  });
+  const modelsQuery = useRuntimeModels(300_000);
 
   // 「音频分离」处理中防重(busy 用 ref:处理是后台异步,不需要重渲染,
   // 只要挡住连点)。

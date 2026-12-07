@@ -29,7 +29,6 @@ import {
 import { NodeShell } from '../NodeShell';
 import {
   fetchGenImagePresets,
-  listRuntimeModels,
   submitCanvasTask,
   pollCanvasTaskUntilDone,
   uploadAsset,
@@ -61,7 +60,7 @@ import { ThumbImg } from '../ThumbImg';
 import { pickRefUploadForNode } from '../utils/uploadRefPicker';
 import { renderRejected } from '../utils/rejectedFiles';
 import { inputLimitViolation } from '../utils/inputLimits';
-import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 export function GenImageNode({ id }: { id: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === id));
@@ -107,12 +106,7 @@ export function GenImageNode({ id }: { id: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
   const gate = useUpstreamGate();
 

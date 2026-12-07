@@ -32,7 +32,6 @@ import {
   type Snapshot,
   getProject,
   getSnapshot,
-  listRuntimeModels,
   updateProject,
 } from '@/shared/api';
 import { sidecarToken } from '@/shared/sidecarSession';
@@ -47,6 +46,7 @@ import { LibraryPanel } from '@/modules/canvas/panels/LibraryPanel';
 import { openProjects } from '@/modules/canvas/projectsModalStore';
 import { openSettings } from '@/modules/settings/settingsModalStore';
 import '../../styles/canvas.css';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 // 桌面端单用户、单窗口：没有画布编辑锁，也就没有 claim / 心跳 /
 // 观看模式。但 canvasMutations 仍要求一个非空 ownerToken 才会发结构性 mutation
@@ -111,12 +111,7 @@ export function CanvasEditorPage() {
   // 用户在节点工具条上手动切模型走同一条路（canvasOps 的 withDynamicFieldReset
   // 复用 UI 那个 modelSettingDefaults）。queryKey 与 GenImage/GenVideo 节点相同，
   // react-query 缓存共享——这里不会多发一次请求。
-  const runtimeModelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const runtimeModelsQuery = useRuntimeModels(60_000);
   const resolveUiSchema = useCallback(
     (modelId: string) => runtimeModelsQuery.data?.find((m) => m.modelId === modelId)?.uiSchema ?? undefined,
     [runtimeModelsQuery.data],

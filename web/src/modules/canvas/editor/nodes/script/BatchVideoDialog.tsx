@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
-import { listRuntimeModels, type UISchemaField } from '@/shared/api';
+import { type UISchemaField } from '@/shared/api';
 import { useScriptSettings } from './useScriptSettings';
 import { MIN_SHOT_SECONDS, type ScriptRow } from './scriptData';
 import { pickClosestDurationOption, spawnVideoNodes, spawnedCountForRow, translateRow, type BatchVideoItem } from './batchVideo';
 import { LABEL_BY_KIND } from './scriptTokens';
 import { SAVE_BTN } from './cellEditors';
 import { ScriptSelect } from './ScriptSelect';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 // 批量生视频弹层：顶部提示条 + 副说明 + 每镜大行卡（勾选/提示词
 // 截断/右侧时长控件）+ 底栏（全选计数 | 模型 | uiSchema 参数下拉 | 确认按钮）。
@@ -17,12 +17,7 @@ export function BatchVideoDialog({ nodeId, onClose }: { nodeId: string; onClose:
   const { settings } = useScriptSettings(nodeId);
   const rows = settings.rows;
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   const videoModels = useMemo(
     () => (modelsQuery.data ?? []).filter((m) => m.type === 'video'),
     [modelsQuery.data],

@@ -16,7 +16,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import { deleteTask, GenerationTask, listRuntimeModels, listTasks } from '@/shared/api';
+import { deleteTask, GenerationTask, listTasks } from '@/shared/api';
 import { useCanvasStore } from '@/modules/canvas/editor/store';
 import { persistNodeById } from '@/modules/canvas/editor/persistence/canvasMutations';
 import { ThumbImg } from '@/modules/canvas/editor/ThumbImg';
@@ -112,12 +112,7 @@ export function HistoryPanel({ open, projectId, onClose }: Props) {
     staleTime: 5_000,
   });
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   const modelTypeById = useMemo(() => {
     const map: Record<string, 'image' | 'video' | 'audio' | 'text'> = {};
     for (const m of modelsQuery.data ?? []) {
@@ -475,6 +470,7 @@ function ContextMenuItem({
 
 import { Loader2 } from 'lucide-react';
 import { mediaCrossOrigin } from '../editor/utils/mediaCrossOrigin';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 function HistoryItem({
   task,

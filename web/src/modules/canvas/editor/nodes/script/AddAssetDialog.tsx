@@ -1,7 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
-import { currentProjectId, listRuntimeModels, submitCanvasTask, type UISchemaField } from '@/shared/api';
+import { currentProjectId, submitCanvasTask, type UISchemaField } from '@/shared/api';
 import { useCanvasStore } from '../../store';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { uploadFileIntoNode } from '../../utils/uploadIntoNode';
@@ -13,6 +12,7 @@ import type { ScriptAsset, ScriptAssets } from './scriptData';
 import { SAVE_BTN } from './cellEditors';
 import { nanoid } from 'nanoid';
 import { ThumbImg } from '../../ThumbImg';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 type SectionKey = keyof ScriptAssets;
 type Tab = 'ai' | 'canvas' | 'upload';
@@ -65,7 +65,7 @@ export function AddAssetDialog({
   const [prompt, setPrompt] = useState(replaceAsset?.description ?? '');
   const [modelId, setModelId] = useState('');
   const [dyn, setDyn] = useState<Record<string, unknown>>({});
-  const modelsQuery = useQuery({ queryKey: ['runtime-models'], queryFn: listRuntimeModels, staleTime: 60_000, networkMode: 'always' });
+  const modelsQuery = useRuntimeModels(60_000);
   const imageModels = useMemo(() => (modelsQuery.data ?? []).filter((m) => m.type === 'image'), [modelsQuery.data]);
   const selectedModel = imageModels.find((m) => m.modelId === modelId) ?? imageModels[0];
   const effectiveModelId = selectedModel?.modelId ?? '';

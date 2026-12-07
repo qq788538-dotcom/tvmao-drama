@@ -12,12 +12,12 @@
 import { redactSecrets } from '@/shared/redact';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as AntApp } from 'antd';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, Loader2, X } from 'lucide-react';
-import { listRuntimeModels, uploadAsset, currentProjectId } from '@/shared/api';
+import { uploadAsset, currentProjectId } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
-import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -56,12 +56,7 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
 
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿续写模型的 uiSchema 铺默认参数。
   const gate = useUpstreamGate();
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 300_000,
-  });
+  const modelsQuery = useRuntimeModels(300_000);
 
   useEffect(() => {
     if (!show) return;

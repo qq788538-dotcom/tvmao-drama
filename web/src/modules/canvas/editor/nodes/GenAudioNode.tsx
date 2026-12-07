@@ -12,7 +12,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
 import { Tooltip } from 'antd';
 import { useCanvasStore, useConnectedInputs } from '../store';
 import { useStoryboardMode } from '../../storyboard/StoryboardContext';
@@ -23,7 +22,6 @@ import {
 } from '../persistence/canvasMutations';
 import { NodeShell } from '../NodeShell';
 import {
-  listRuntimeModels,
   submitCanvasTask,
   pollCanvasTaskUntilDone,
   uploadAsset,
@@ -44,7 +42,7 @@ import { PromptMentionEditor, serializeMentionPrompt, stripDeadMentions } from '
 import { useMediaNodeMenu } from './useMediaNodeMenu';
 import { WaveformPlayer } from './WaveformPlayer';
 import { AudioActionsBar } from './AudioActionsBar';
-import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 // GenAudioNode 是 GenImageNode 的音频版复制适配：同一套「模型选择 + @提及提示词 +
 // 估价 + 异步提交/轮询 + 多版本 history」流程，砍掉图片特有的比例/分辨率/尺寸联动
@@ -68,12 +66,7 @@ export function GenAudioNode({ id }: { id: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
   const gate = useUpstreamGate();
 

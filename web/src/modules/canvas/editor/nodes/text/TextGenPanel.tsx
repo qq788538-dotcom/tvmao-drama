@@ -3,11 +3,10 @@
 // 统一 DB 队列，结果由后端 sink 权威写回 settings.text，轮询在 TextNode 里。
 import { useState } from 'react';
 import { ArrowUp, Check, ChevronDown, ImageIcon } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
 import { useCanvasStore, useConnectedInputs } from '../../store';
 import { persistNodeById, flushNodePatch, scheduleNodePatch } from '../../persistence/canvasMutations';
-import { listRuntimeModels, submitCanvasTask } from '@/shared/api';
-import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { submitCanvasTask } from '@/shared/api';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 export function TextGenPanel({ nodeId }: { nodeId: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === nodeId));
@@ -16,12 +15,7 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
   const linked = useConnectedInputs(nodeId);
   const [modelOpen, setModelOpen] = useState(false);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
   const gate = useUpstreamGate();
 

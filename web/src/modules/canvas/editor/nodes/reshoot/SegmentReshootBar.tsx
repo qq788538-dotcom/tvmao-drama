@@ -14,16 +14,15 @@
 import { redactSecrets } from '@/shared/redact';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as AntApp } from 'antd';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, Loader2, X } from 'lucide-react';
 import {
-  listRuntimeModels,
   uploadAsset,
   currentProjectId,
 } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
-import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -72,12 +71,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿重拍模型(写死 RESHOOT_MODEL_ID)
   // 的 uiSchema 铺默认参数。模型中心没配它时工具条已拦,这里兜底再查一次。
   const gate = useUpstreamGate();
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 300_000,
-  });
+  const modelsQuery = useRuntimeModels(300_000);
 
   useEffect(() => {
     if (!show) return;

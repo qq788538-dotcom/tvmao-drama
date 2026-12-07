@@ -2,7 +2,7 @@
 // 画布上的生成节点和模型中心都读它；自填模式下一切照旧（不拦、不提示）。
 import { useEffect } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { api, type ModelConfig } from '@/shared/api';
+import { api, listRuntimeModels, type ModelConfig } from '@/shared/api';
 import { openSettings } from './settingsModalStore';
 
 export interface UpstreamStatus {
@@ -193,6 +193,17 @@ function watchRecovery(qc: QueryClient): () => void {
       recoveryWatchers.delete(qc);
     }
   };
+}
+
+/**
+ * 运行时模型目录（节点模型下拉、批量生视频、历史面板等）的唯一订阅入口，所有组件都用它，不要自己写 useQuery。
+ * 自带 networkMode 'always'（发往本机 sidecar，系统离线不暂停）和出错自恢复：恢复监听挂在这里而不是 useUpstreamSnapshot，
+ * 这样画布上只有剧本节点、没有任何上游状态订阅者时，批量生视频面板出错后同样能恢复。runtimeModels.entry.test.ts 盯着这一点。
+ */
+export function useRuntimeModels(staleTime = 60_000) {
+  const qc = useQueryClient();
+  useEffect(() => watchRecovery(qc), [qc]);
+  return useQuery({ queryKey: [...RUNTIME_MODELS_KEY], queryFn: listRuntimeModels, networkMode: 'always', staleTime });
 }
 
 /** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录但目录为空或过期 15 秒一次，正常 1 分钟一次；状态还没拿到（首次加载慢、取失败）时也 3 秒重试，不会卡死。 */

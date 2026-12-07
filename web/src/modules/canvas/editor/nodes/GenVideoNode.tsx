@@ -16,7 +16,6 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
 import { App as AntApp, Tooltip, message } from 'antd';
 import { useCanvasStore, useConnectedInputs } from '../store';
 import { useStoryboardMode } from '../../storyboard/StoryboardContext';
@@ -32,7 +31,6 @@ import { useMediaNodeMenu } from './useMediaNodeMenu';
 import { VideoActionsBar } from './VideoActionsBar';
 import { VideoPlayer } from './VideoPlayer';
 import {
-  listRuntimeModels,
   pollCanvasTaskUntilDone,
   submitCanvasTask,
   uploadAsset,
@@ -63,7 +61,7 @@ import {
 import { AdvancedEditDialog } from './advanced-edit/AdvancedEditDialog';
 import { saveAnnotations } from './advanced-edit/save';
 import { mediaCrossOrigin } from '../utils/mediaCrossOrigin';
-import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 export function GenVideoNode({ id }: { id: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === id));
@@ -102,12 +100,7 @@ export function GenVideoNode({ id }: { id: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
   // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
   const gate = useUpstreamGate();
 
