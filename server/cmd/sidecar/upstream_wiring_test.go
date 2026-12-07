@@ -39,6 +39,7 @@ type upCloud struct {
 	estCredits int64
 	token      atomic.Value // string；空则用默认令牌
 	estErr     atomic.Value // errBox：非空错误则估价返回它
+	meErr      atomic.Value // errBox：非空错误则查余额（/me）返回它
 }
 
 type errBox struct{ err error }
@@ -61,6 +62,9 @@ func (c *upCloud) Exchange(_ context.Context, req cloud.ExchangeRequest) (*cloud
 		User: cloud.User{ID: "1001", Email: "user@example.test", BalanceCredits: 1000}}, nil
 }
 func (c *upCloud) Me(context.Context) (*cloud.User, error) {
+	if b, ok := c.meErr.Load().(errBox); ok && b.err != nil {
+		return nil, b.err
+	}
 	return &cloud.User{ID: "1001", Email: "user@example.test", BalanceCredits: 1000}, nil
 }
 func (c *upCloud) Models(context.Context) ([]cloud.Model, error) {
@@ -110,6 +114,7 @@ type upApp struct {
 	conn *sql.DB
 	acct *account.Service
 	cl   *upCloud
+	app  *app
 }
 
 func newUpApp(t *testing.T, signedIn bool, prep func(conn *sql.DB)) *upApp {
@@ -132,11 +137,26 @@ func newUpApp(t *testing.T, signedIn bool, prep func(conn *sql.DB)) *upApp {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 账号和脚本节点在 main 里单独装配，这里照做，提交闸的入口表才能覆盖到它们。
+	a.deps.Account = apphttp.NewAccountHandler(acct, a.deps.Auth.AllowedHosts)
+	ctx, cancel := context.WithCancel(context.Background())
+	script, workers, err := wireCanvasScript(ctx, conn, dataDir, "", upstreamEnv{acct: acct})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	a.deps.CanvasScript = script
+	t.Cleanup(func() {
+		cancel()
+		for _, w := range workers {
+			<-w
+		}
+	})
 	apphttp.MustWire(a.deps)
 	apphttp.MustWireCLI(a.deps)
 	srv := httptest.NewServer(apphttp.NewRouter(a.deps))
 	t.Cleanup(srv.Close)
-	return &upApp{srv: srv, conn: conn, acct: acct, cl: cl}
+	return &upApp{srv: srv, conn: conn, acct: acct, cl: cl, app: a}
 }
 
 func (u *upApp) do(t *testing.T, method, path, token, body string) (int, string) {

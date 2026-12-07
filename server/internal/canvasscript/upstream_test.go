@@ -76,13 +76,55 @@ func TestSubmitCloudModeRejectsBeforeInsert(t *testing.T) {
 	svc, conn := newTestService(t, testConfig(), sk, fakeModels{})
 	svc.settings = cloudModeStore{svc.settings}
 	_, err := svc.Submit(context.Background(), 1, 7, "node-1", testStyle, "第一场：安岁推门。", 10, testModel, nil)
-	var ue *UserError
-	if !errors.As(err, &ue) || !strings.Contains(ue.Msg, "云端模式") {
-		t.Fatalf("应是可读的云端模式说明, got %v", err)
+	if !errors.Is(err, models.ErrCloudModeUnsupported) {
+		t.Fatalf("应返回统一的云端模式哨兵错误（HTTP 层映射成 409）, got %v", err)
 	}
 	var n int
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM canvas_script_tasks`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("不该落任务行: n=%d err=%v", n, err)
+	}
+}
+
+type unknownModeStore struct{ settingsStore }
+
+func (unknownModeStore) UpstreamMode() (models.ModeState, error) {
+	return models.ModeState{}, errors.New("injected: 读上游模式失败")
+}
+
+// 模式无法确定：提交拒绝（不落行），worker 不领取、领取后发现也不计尝试不判失败。
+func TestScriptWhenModeUnknown(t *testing.T) {
+	sk := &fakeSkills{content: validCandidate}
+	svc, conn := newTestService(t, testConfig(), sk, fakeModels{upstream: map[string][2]string{testModel: {"https://own.example", "sk-own"}}})
+	id := submitOne(t, svc)
+	custom := svc.settings
+	svc.settings = unknownModeStore{custom}
+
+	_, err := svc.Submit(context.Background(), 1, 7, "node-2", testStyle, "第一场：安岁推门。", 10, testModel, nil)
+	if err == nil || !strings.Contains(err.Error(), "暂时无法确认上游模式") {
+		t.Fatalf("提交应因无法确认模式而拒绝, got %v", err)
+	}
+	var n int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM canvas_script_tasks`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("不该多出任务行: n=%d err=%v", n, err)
+	}
+
+	svc.claimAndRun(context.Background())
+	svc.running.Wait()
+	if st, _, attempts := taskRow(t, conn, id); st != StatusPending || attempts != 0 {
+		t.Fatalf("模式无法确定时不该领取: status=%s attempts=%d", st, attempts)
+	}
+
+	task, ok := func() (*Task, bool) { svc.settings = custom; return svc.claimOne(context.Background()) }()
+	if !ok {
+		t.Fatal("应领到任务")
+	}
+	svc.settings = unknownModeStore{custom}
+	svc.execute(context.Background(), task, testConfig())
+	if len(sk.runs) != 0 {
+		t.Fatalf("不该运行 skill: %d", len(sk.runs))
+	}
+	if st, msg, attempts := taskRow(t, conn, id); st != StatusPending || attempts != 0 || msg != "" {
+		t.Fatalf("领取后才发现无法确认：应回到 pending 且不计尝试: status=%s attempts=%d err=%q", st, attempts, msg)
 	}
 }
 

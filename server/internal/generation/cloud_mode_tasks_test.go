@@ -21,10 +21,14 @@ import (
 // switchSettings 是能在测试中途切换模式的全局配置。
 type switchSettings struct {
 	planSettings
-	cloud atomic.Bool
+	cloud  atomic.Bool
+	broken atomic.Bool // 读模式失败：模式「无法确定」
 }
 
 func (s *switchSettings) UpstreamMode() (models.ModeState, error) {
+	if s.broken.Load() {
+		return models.ModeState{}, errors.New("injected: 读上游模式失败")
+	}
 	if s.cloud.Load() {
 		return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCloud, Explicit: true}, CloudConfigured: true, CloudSignedIn: true, CloudUserID: "u-1"}, nil
 	}
