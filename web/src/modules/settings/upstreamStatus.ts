@@ -1,6 +1,7 @@
 // 上游模式在前端的样子：sidecar 的 /models 响应里带 upstream 字段，说明当前是云端还是自填网关、是否已登录、列表是否可能已过期。
 // 画布上的生成节点和模型中心都读它；自填模式下一切照旧（不拦、不提示）。
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api, type ModelConfig } from '@/shared/api';
 import { openSettings } from './settingsModalStore';
 
@@ -116,25 +117,99 @@ export function applyGeneralToSnapshot(old: UpstreamSnapshot | undefined, g: { u
   return { models: same ? old.models : [], upstream: { ...CUSTOM, cloudMissing: g.cloudMissing === true } };
 }
 
-/** 两次快照有没有变化：模式、登录、过期标记、说明文字、模型列表（含顺序）任一不同都算变了。 */
+/** 稳定序列化：对象键排序，键顺序不同的等价内容得到同一个串。 */
+function stable(v: unknown): string {
+  return JSON.stringify(v, (_k, x) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : x,
+  );
+}
+
+/** 会影响节点渲染的模型字段的摘要：类型、名称、参数表单（uiSchema）、输入限制（genControl）、价格说明、启用与排序。 */
+export function modelDigest(m: ModelConfig): string {
+  return stable([m.modelId, m.type, m.name, m.priceNote ?? '', m.uiSchema ?? null, m.genControl ?? null, m.enabled, m.hidden, m.sortOrder]);
+}
+
+/** 两次快照有没有变化：模式、登录、过期标记、说明文字、模型列表（含顺序、每个模型影响渲染的字段）任一不同都算变了。 */
 export function snapshotChanged(a: UpstreamSnapshot, b: UpstreamSnapshot): boolean {
   const x = a.upstream;
   const y = b.upstream;
   if (x.mode !== y.mode || x.signedIn !== y.signedIn || x.stale !== y.stale || x.notice !== y.notice || x.cloudMissing !== y.cloudMissing) return true;
   if (a.models.length !== b.models.length) return true;
-  return a.models.some((m, i) => m.modelId !== b.models[i].modelId || m.name !== b.models[i].name);
+  return a.models.some((m, i) => modelDigest(m) !== modelDigest(b.models[i]));
+}
+
+const RUNTIME_MODELS_KEY = ['runtime-models'] as const;
+
+/** 出错的查询：只重取有人在看、且当前没在请求的，已在途的不打断。 */
+function refetchFailed(qc: QueryClient): void {
+  for (const queryKey of [UPSTREAM_STATUS_KEY, RUNTIME_MODELS_KEY]) {
+    void qc.refetchQueries(
+      { queryKey: [...queryKey], type: 'active', predicate: (q) => q.state.status === 'error' && q.state.fetchStatus === 'idle' },
+      { cancelRefetch: false },
+    );
+  }
+}
+
+const recoveryWatchers = new WeakMap<QueryClient, { count: number; stop: () => void }>();
+
+/**
+ * 上游状态和运行时模型查询出错后自己恢复，直到成功：每个 UPSTREAM_RETRY_MS 重取一次出错的查询，
+ * 收到 online、窗口获得焦点、页面重新可见时立即重取一次。
+ * 这两个查询都设了 networkMode 'always'，没有 React Query 默认的「重连后刷新」；自填模式成功后也不轮询，
+ * 所以出错（例如本机 sidecar 暂时不可达）而重试耗尽之后，没有这一层就再也不会好。
+ * 按 QueryClient 共享一个定时器和一组监听，最后一个使用者卸载时清理。成功后什么都不做，各模式回到原来的节奏。
+ */
+function watchRecovery(qc: QueryClient): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let w = recoveryWatchers.get(qc);
+  if (!w) {
+    const run = () => refetchFailed(qc);
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden') run();
+    };
+    const timer = setInterval(run, UPSTREAM_RETRY_MS);
+    window.addEventListener('online', run);
+    window.addEventListener('focus', run);
+    document.addEventListener('visibilitychange', onVisible);
+    w = {
+      count: 0,
+      stop: () => {
+        clearInterval(timer);
+        window.removeEventListener('online', run);
+        window.removeEventListener('focus', run);
+        document.removeEventListener('visibilitychange', onVisible);
+      },
+    };
+    recoveryWatchers.set(qc, w);
+  }
+  const shared = w;
+  shared.count += 1;
+  return () => {
+    shared.count -= 1;
+    if (shared.count === 0) {
+      shared.stop();
+      recoveryWatchers.delete(qc);
+    }
+  };
 }
 
 /** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录但目录为空或过期 15 秒一次，正常 1 分钟一次；状态还没拿到（首次加载慢、取失败）时也 3 秒重试，不会卡死。 */
 export function useUpstreamSnapshot() {
   const qc = useQueryClient();
+  useEffect(() => watchRecovery(qc), [qc]);
   return useQuery({
     queryKey: UPSTREAM_STATUS_KEY,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const prev = qc.getQueryData<UpstreamSnapshot>(UPSTREAM_STATUS_KEY);
       const next = await fetchUpstreamSnapshot();
+      // 请求期间身份或模式变了、这次查询被取消：结果不会写进缓存，也不拿它去刷新别的查询。
+      if (signal.aborted) return next;
       // 首次成功、登录、退出、切换模式、列表变过期、目录从空变为有：节点模型下拉用的 runtime-models 跟着刷新。
       // 首次成功也要刷：打开节点时 sidecar 短暂不可达，runtime-models 的首取和重试都失败了，之后恢复，它自己不会再取。
+      // 已有快照且内容变了：先取消在途的旧请求再重取，否则会复用它，旧响应迟到时把旧状态下的模型留在界面上。
+      if (prev && snapshotChanged(prev, next)) void qc.cancelQueries({ queryKey: [...RUNTIME_MODELS_KEY] });
       if (!prev || snapshotChanged(prev, next)) void qc.invalidateQueries({ queryKey: ['runtime-models'] });
       return next;
     },
@@ -144,6 +219,8 @@ export function useUpstreamSnapshot() {
     retry: false,
     refetchOnWindowFocus: true,
     refetchInterval: (q) => {
+      // 出错状态（不管有没有旧数据、什么模式）持续短间隔重试到成功；成功后回到各模式原来的节奏，自填模式不轮询。
+      if (q.state.status === 'error') return UPSTREAM_RETRY_MS;
       const d = q.state.data;
       if (!d) return UPSTREAM_RETRY_MS;
       if (d.upstream.mode !== 'cloud') return false;

@@ -19,8 +19,19 @@ export const SETTINGS_DEPENDENT_QUERY_KEYS: readonly (readonly string[])[] = [
   ['settings-models'],
 ];
 
-/** 任何模型 / 画布配置 / Agent 模型保存或恢复默认成功后调用。 */
+/** 身份或模式变化会让这两个查询的在途请求作废：旧响应迟到不能写进缓存。 */
+export const UPSTREAM_IDENTITY_QUERY_KEYS: readonly (readonly string[])[] = [['runtime-models'], ['upstream-status']];
+
+/** 取消在途的上游状态和运行时模型查询（回到取消前的缓存），之后的失效会重新发请求，而不是复用在途的旧请求。 */
+export function cancelUpstreamQueries(qc: QueryClient): void {
+  for (const queryKey of UPSTREAM_IDENTITY_QUERY_KEYS) {
+    void qc.cancelQueries({ queryKey: [...queryKey] });
+  }
+}
+
+/** 任何模型 / 画布配置 / Agent 模型保存或恢复默认成功后调用；也是切换模式、登录、退出之后的刷新入口。 */
 export function invalidateAfterSettingsChange(qc: QueryClient): void {
+  cancelUpstreamQueries(qc);
   for (const queryKey of SETTINGS_DEPENDENT_QUERY_KEYS) {
     void qc.invalidateQueries({ queryKey: [...queryKey] });
   }
