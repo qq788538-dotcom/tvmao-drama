@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '../testing/domSetup';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntApp } from 'antd';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AccountApiError, type AccountView } from '../accountApi';
@@ -19,8 +19,7 @@ import { AccountCard, accountRefetchInterval, PENDING_POLL_MS } from './AccountC
 
 const signedOut: AccountView = { configured: true, status: 'signedOut', balanceAvailable: false };
 
-function renderCard() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderCard(qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
       <AntApp>
@@ -78,6 +77,96 @@ describe('AccountCard', () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByText('user@example.test')).toBeNull();
     expect(screen.getByRole('button', { name: /登\s*录/ })).toBeTruthy();
+  });
+
+  const signedInView: AccountView = { configured: true, status: 'signedIn', email: 'user@example.test', userId: '1001', balanceAvailable: true, balanceCredits: 1000 };
+
+  it('点了退出、DELETE 还没返回时窗口获得焦点：不发起账号查询，DELETE 先返回后卡片也不会重新显示旧邮箱', async () => {
+    const gets: Array<(v: unknown) => void> = [];
+    mocks.get.mockImplementationOnce(() => Promise.resolve(signedInView)).mockImplementation(() => new Promise((r) => gets.push(r)));
+    let deleted!: (v: unknown) => void;
+    mocks.logout.mockImplementation(() => new Promise((r) => (deleted = r)));
+    renderCard();
+    expect(await screen.findByText('user@example.test')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
+    await waitFor(() => expect(mocks.logout).toHaveBeenCalledTimes(1));
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 30));
+    await act(async () => {
+      deleted(signedOut);
+    });
+    expect(await screen.findByRole('button', { name: /登\s*录/ })).toBeTruthy();
+    await act(async () => {
+      gets.forEach((r) => r(signedInView));
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('user@example.test')).toBeNull();
+  });
+
+  it('退出进行中被别处触发的账号查询，拿到退出前的状态也不能在退出成功后盖回缓存', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const gets: Array<(v: unknown) => void> = [];
+    mocks.get.mockImplementationOnce(() => Promise.resolve(signedInView)).mockImplementation(() => new Promise((r) => gets.push(r)));
+    let deleted!: (v: unknown) => void;
+    mocks.logout.mockImplementation(() => new Promise((r) => (deleted = r)));
+    renderCard(qc);
+    expect(await screen.findByText('user@example.test')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
+    await waitFor(() => expect(mocks.logout).toHaveBeenCalledTimes(1));
+    void qc.refetchQueries({ queryKey: ['account'] });
+    await waitFor(() => expect(gets.length).toBeGreaterThan(0));
+    await act(async () => {
+      deleted(signedOut);
+    });
+    expect(await screen.findByRole('button', { name: /登\s*录/ })).toBeTruthy();
+    await act(async () => {
+      gets.forEach((r) => r(signedInView));
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByText('user@example.test')).toBeNull();
+    expect(qc.getQueryData<AccountView>(['account'])?.status).toBe('signedOut');
+  });
+
+  it('系统报告离线时点登录：请求照常发给本机 sidecar，不会一直转圈', async () => {
+    mocks.get.mockResolvedValue(signedOut);
+    mocks.start.mockRejectedValue(new AccountApiError(503, '连不上云端，请稍后再试', 'CLOUD_UNREACHABLE'));
+    renderCard();
+    const btn = await screen.findByRole('button', { name: /登\s*录/ });
+    try {
+      act(() => {
+        window.dispatchEvent(new Event('offline'));
+      });
+      fireEvent.click(btn);
+      await waitFor(() => expect(mocks.start).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText('连不上云端，请稍后再试')).toBeTruthy();
+    } finally {
+      act(() => {
+        window.dispatchEvent(new Event('online'));
+      });
+    }
+  });
+
+  it('系统报告离线时账号查询和退出也照常发给本机 sidecar', async () => {
+    mocks.get.mockResolvedValue(signedInView);
+    mocks.logout.mockResolvedValue(signedOut);
+    try {
+      renderCard();
+      expect(await screen.findByText('user@example.test')).toBeTruthy();
+      act(() => {
+        window.dispatchEvent(new Event('offline'));
+      });
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+      fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
+      await waitFor(() => expect(mocks.logout).toHaveBeenCalledTimes(1));
+      expect(await screen.findByRole('button', { name: /登\s*录/ })).toBeTruthy();
+    } finally {
+      act(() => {
+        window.dispatchEvent(new Event('online'));
+      });
+    }
   });
 
   it('退出和发起登录都会取消在途的账号查询', async () => {
