@@ -48,6 +48,10 @@ export function AccountCard() {
     refetchInterval: (q) => (mutating.current > 0 ? false : accountRefetchInterval(q.state.data)),
     refetchIntervalInBackground: true,
     retry: false,
+    // 窗口焦点、页面可见由下面自己的监听处理（会检查 mutating）；库自带的自动刷新会绕过这个检查，所以关掉。
+    // 重新联网的自动刷新同样绕过检查；请求只发往本机，联网状态与它无关，也一并关掉。
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     // 请求发往本机 sidecar，不依赖外网：系统报告离线时也照常发，连不上云端由 sidecar 判断并回报。
     networkMode: 'always',
   });
