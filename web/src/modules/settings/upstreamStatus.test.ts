@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { gateOf, normalizeStatus, snapshotChanged, type UpstreamSnapshot, type UpstreamStatus } from './upstreamStatus';
+import { CLOUD_MODE_UNSUPPORTED, applyGeneralToSnapshot, gateOf, normalizeStatus, snapshotChanged, type UpstreamSnapshot, type UpstreamStatus } from './upstreamStatus';
 
 const st = (over: Partial<UpstreamStatus>): UpstreamStatus => ({ mode: 'custom', signedIn: false, stale: false, notice: '', cloudMissing: false, ...over });
 
@@ -26,6 +26,7 @@ describe('gateOf', () => {
   it('云端模式未登录：要登录，提交不可用', () => {
     expect(gateOf(st({ mode: 'cloud', notice: '请先登录' }))).toEqual({
       mode: 'cloud', signInRequired: true, submitBlocked: true, submitHint: '请先登录云端账号', stale: false, notice: '请先登录',
+      blockedMessage: CLOUD_MODE_UNSUPPORTED,
     });
   });
 
@@ -37,6 +38,41 @@ describe('gateOf', () => {
 
   it('云端列表过期时带上标记和原因', () => {
     expect(gateOf(st({ mode: 'cloud', signedIn: true, stale: true, notice: '可能已过期' }))).toMatchObject({ stale: true, notice: '可能已过期' });
+  });
+});
+
+describe('gateOf blockedMessage', () => {
+  it('云端模式（已登录或未登录）给与 sidecar 同一句云端模式说明；自填不拦时为空；状态未确认给确认中的说明', () => {
+    expect(gateOf(st({ mode: 'cloud', signedIn: true })).blockedMessage).toBe(CLOUD_MODE_UNSUPPORTED);
+    expect(gateOf(st({ mode: 'cloud' })).blockedMessage).toBe(CLOUD_MODE_UNSUPPORTED);
+    expect(gateOf(st({})).blockedMessage).toBe('');
+    expect(gateOf(undefined).blockedMessage).toContain('确认');
+    expect(gateOf(undefined, true).blockedMessage).toContain('重试');
+  });
+});
+
+describe('applyGeneralToSnapshot', () => {
+  const snap = (over: Partial<UpstreamStatus>, n = 1): UpstreamSnapshot => ({
+    models: Array.from({ length: n }, (_, i) => ({ modelId: `m${i}`, name: `m${i}` }) as never),
+    upstream: st(over),
+  });
+  it('没有旧缓存：按响应的模式造一份，云端先按未登录（拦着，3 秒一轮重取）', () => {
+    expect(applyGeneralToSnapshot(undefined, { upstreamMode: 'cloud' })).toEqual({ models: [], upstream: st({ mode: 'cloud' }) });
+    expect(applyGeneralToSnapshot(undefined, { upstreamMode: 'custom', cloudMissing: true }).upstream).toEqual(st({ cloudMissing: true }));
+  });
+  it('custom → cloud：模式换成 cloud，旧列表清空（那是本地模型）', () => {
+    const next = applyGeneralToSnapshot(snap({}), { upstreamMode: 'cloud' });
+    expect(next.upstream).toEqual(st({ mode: 'cloud' }));
+    expect(next.models).toEqual([]);
+  });
+  it('cloud → custom：换成 custom，云端列表清空', () => {
+    const next = applyGeneralToSnapshot(snap({ mode: 'cloud', signedIn: true }), { upstreamMode: 'custom' });
+    expect(next.upstream).toEqual(st({}));
+    expect(next.models).toEqual([]);
+  });
+  it('模式没变：登录状态、列表沿用旧的', () => {
+    const old = snap({ mode: 'cloud', signedIn: true, stale: true, notice: 'n' }, 2);
+    expect(applyGeneralToSnapshot(old, { upstreamMode: 'cloud' })).toEqual(old);
   });
 });
 

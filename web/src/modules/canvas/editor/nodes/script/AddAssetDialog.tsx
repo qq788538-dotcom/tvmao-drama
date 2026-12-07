@@ -65,7 +65,7 @@ export function AddAssetDialog({
   const [prompt, setPrompt] = useState(replaceAsset?.description ?? '');
   const [modelId, setModelId] = useState('');
   const [dyn, setDyn] = useState<Record<string, unknown>>({});
-  const modelsQuery = useQuery({ queryKey: ['runtime-models'], queryFn: listRuntimeModels, staleTime: 60_000 });
+  const modelsQuery = useQuery({ queryKey: ['runtime-models'], queryFn: listRuntimeModels, staleTime: 60_000, networkMode: 'always' });
   const imageModels = useMemo(() => (modelsQuery.data ?? []).filter((m) => m.type === 'image'), [modelsQuery.data]);
   const selectedModel = imageModels.find((m) => m.modelId === modelId) ?? imageModels[0];
   const effectiveModelId = selectedModel?.modelId ?? '';

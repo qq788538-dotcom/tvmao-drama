@@ -2,6 +2,7 @@ import { Alert, App as AntApp, Button, Card, Collapse, Space, Tag, Typography } 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorText, getGeneral, setUpstreamMode, type GeneralSettings, type UpstreamMode } from '../api';
 import { invalidateAfterSettingsChange } from '../invalidate';
+import { UPSTREAM_STATUS_KEY, applyGeneralToSnapshot, type UpstreamSnapshot } from '../upstreamStatus';
 
 /** 没有配置云端、也没有残留的云端选择时没有可选的模式，整张卡片不出现，自填用户看到的页面和以前一样。 */
 export function showsModeCard(g: GeneralSettings | undefined): boolean {
@@ -12,13 +13,17 @@ export function showsModeCard(g: GeneralSettings | undefined): boolean {
 export function UpstreamModeCard() {
   const { message, modal } = AntApp.useApp();
   const qc = useQueryClient();
-  const general = useQuery({ queryKey: ['settings-general'], queryFn: getGeneral });
+  // 发往本机 sidecar 的查询和修改：系统报告离线时也不暂停。
+  const general = useQuery({ queryKey: ['settings-general'], queryFn: getGeneral, networkMode: 'always' });
   const g = general.data;
 
   const switchMode = useMutation({
     mutationFn: (mode: UpstreamMode) => setUpstreamMode(mode),
+    networkMode: 'always',
     onSuccess: (next) => {
       qc.setQueryData(['settings-general'], next);
+      // 马上按 PUT 的响应更新上游状态，不依赖随后那次刷新成功：刷新失败时节点的提交按钮也已按新模式拦住。
+      qc.setQueryData<UpstreamSnapshot>(UPSTREAM_STATUS_KEY, (old) => applyGeneralToSnapshot(old, next));
       invalidateAfterSettingsChange(qc);
       message.success(next.upstreamMode === 'cloud' ? '已切换到云端模式' : '已切换到自填网关');
     },

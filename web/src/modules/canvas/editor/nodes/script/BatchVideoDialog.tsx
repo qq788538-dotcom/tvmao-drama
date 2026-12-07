@@ -20,6 +20,7 @@ export function BatchVideoDialog({ nodeId, onClose }: { nodeId: string; onClose:
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
+    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
     staleTime: 60_000,
   });
   const videoModels = useMemo(

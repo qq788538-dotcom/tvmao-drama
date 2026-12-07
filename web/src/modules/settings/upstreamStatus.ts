@@ -52,6 +52,10 @@ export const UPSTREAM_STATUS_FAILED = '无法确认上游模式，正在自动�
 
 /** 状态没取到时（加载中、取失败）每隔多久重取一次。 */
 export const UPSTREAM_RETRY_MS = 3_000;
+/** 云端已登录但目录为空或标了过期：与服务端对云端失败的 15 秒退避一致，云端一恢复就能尽快拿到列表。 */
+export const UPSTREAM_CATALOG_RETRY_MS = 15_000;
+/** 云端已登录且目录正常时的复查间隔。 */
+export const UPSTREAM_STEADY_MS = 60_000;
 
 export interface Gate {
   mode: 'cloud' | 'custom';
@@ -64,6 +68,8 @@ export interface Gate {
   stale: boolean;
   /** 列表为空或已过期时的说明。 */
   notice: string;
+  /** 提交被拦时给用户看的说明：云端模式是与 sidecar 同一句的云端模式说明，状态未确认是「正在确认」或「无法确认」。没被拦时为空。 */
+  blockedMessage: string;
 }
 
 /**
@@ -76,10 +82,11 @@ export function gateOf(s: UpstreamStatus | undefined, failed = false): Gate {
     return {
       mode: 'custom', signInRequired: false, submitBlocked: true,
       submitHint: failed ? UPSTREAM_STATUS_FAILED : UPSTREAM_STATUS_LOADING, stale: false, notice: '',
+      blockedMessage: failed ? UPSTREAM_STATUS_FAILED : UPSTREAM_STATUS_LOADING,
     };
   }
   if (s.mode !== 'cloud') {
-    return { mode: 'custom', signInRequired: false, submitBlocked: false, submitHint: '', stale: false, notice: '' };
+    return { mode: 'custom', signInRequired: false, submitBlocked: false, submitHint: '', stale: false, notice: '', blockedMessage: '' };
   }
   return {
     mode: 'cloud',
@@ -88,7 +95,25 @@ export function gateOf(s: UpstreamStatus | undefined, failed = false): Gate {
     submitHint: s.signedIn ? CLOUD_SUBMIT_COMING_SOON : CLOUD_SUBMIT_NEEDS_SIGN_IN,
     stale: s.stale,
     notice: s.notice,
+    blockedMessage: CLOUD_MODE_UNSUPPORTED,
   };
+}
+
+/**
+ * 切换模式的 PUT 响应 → 上游状态。切换成功就立刻用它更新缓存，不依赖随后那次刷新成功：
+ * 已有 custom 缓存时切到 cloud 而刷新失败，按钮也得按 cloud 拦住，轮询也不能停。
+ * 登录状态、列表这些响应里没有的，模式没变时沿用旧的，变了就按「还没取到」：云端先按未登录（拦着、3 秒一轮重取），列表清空。
+ */
+export function applyGeneralToSnapshot(old: UpstreamSnapshot | undefined, g: { upstreamMode?: string; cloudMissing?: boolean }): UpstreamSnapshot {
+  const mode = g.upstreamMode === 'cloud' ? 'cloud' : 'custom';
+  const same = old?.upstream.mode === mode;
+  if (mode === 'cloud') {
+    return {
+      models: same ? old.models : [],
+      upstream: same ? old.upstream : { mode: 'cloud', signedIn: false, stale: false, notice: '', cloudMissing: false },
+    };
+  }
+  return { models: same ? old.models : [], upstream: { ...CUSTOM, cloudMissing: g.cloudMissing === true } };
 }
 
 /** 两次快照有没有变化：模式、登录、过期标记、说明文字、模型列表（含顺序）任一不同都算变了。 */
@@ -100,7 +125,7 @@ export function snapshotChanged(a: UpstreamSnapshot, b: UpstreamSnapshot): boole
   return a.models.some((m, i) => m.modelId !== b.models[i].modelId || m.name !== b.models[i].name);
 }
 
-/** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录 1 分钟一次；状态还没拿到（首次加载慢、取失败）时也 3 秒重试，不会卡死。 */
+/** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录但目录为空或过期 15 秒一次，正常 1 分钟一次；状态还没拿到（首次加载慢、取失败）时也 3 秒重试，不会卡死。 */
 export function useUpstreamSnapshot() {
   const qc = useQueryClient();
   return useQuery({
@@ -108,18 +133,22 @@ export function useUpstreamSnapshot() {
     queryFn: async () => {
       const prev = qc.getQueryData<UpstreamSnapshot>(UPSTREAM_STATUS_KEY);
       const next = await fetchUpstreamSnapshot();
-      // 登录、退出、切换模式、列表变过期、目录从空变为有：节点模型下拉用的 runtime-models 跟着刷新。
-      if (prev && snapshotChanged(prev, next)) void qc.invalidateQueries({ queryKey: ['runtime-models'] });
+      // 首次成功、登录、退出、切换模式、列表变过期、目录从空变为有：节点模型下拉用的 runtime-models 跟着刷新。
+      // 首次成功也要刷：打开节点时 sidecar 短暂不可达，runtime-models 的首取和重试都失败了，之后恢复，它自己不会再取。
+      if (!prev || snapshotChanged(prev, next)) void qc.invalidateQueries({ queryKey: ['runtime-models'] });
       return next;
     },
+    // 发往本机 sidecar 的查询：系统报告离线（没网、VPN 切换）不等于 sidecar 不可达，不能被暂停，否则自填用户的提交按钮会一直禁用。
+    networkMode: 'always',
     staleTime: 10_000,
     retry: false,
     refetchOnWindowFocus: true,
     refetchInterval: (q) => {
-      const u = q.state.data?.upstream;
-      if (!u) return UPSTREAM_RETRY_MS;
-      if (u.mode !== 'cloud') return false;
-      return u.signedIn ? 60_000 : UPSTREAM_RETRY_MS;
+      const d = q.state.data;
+      if (!d) return UPSTREAM_RETRY_MS;
+      if (d.upstream.mode !== 'cloud') return false;
+      if (!d.upstream.signedIn) return UPSTREAM_RETRY_MS;
+      return d.upstream.stale || d.models.length === 0 ? UPSTREAM_CATALOG_RETRY_MS : UPSTREAM_STEADY_MS;
     },
   });
 }

@@ -19,6 +19,7 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
+    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
     staleTime: 60_000,
   });
   // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。

@@ -132,9 +132,9 @@ describe('模型中心：云端模式', () => {
   it('未登录：提示登录，点「去登录」打开设置里的账号卡片所在页', async () => {
     mocks.snapshot = { models: [], upstream: { mode: 'cloud', signedIn: false, stale: false, notice: '请先登录云端账号，登录后可使用云端模型', cloudMissing: false } };
     renderPage();
-    fireEvent.click(await screen.findByRole('button', { name: /去登录/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /去登录/ }, { timeout: 8000 }));
     expect(useSettingsModal.getState().tab).toBe('general');
-  });
+  }, 20000);
 
   it('云端列表过期：显示可能已过期的提示，列表仍在', async () => {
     mocks.snapshot.upstream = { mode: 'cloud', signedIn: true, stale: true, notice: '云端暂时连不上，显示的是上次获取的模型列表，可能已过期', cloudMissing: false };

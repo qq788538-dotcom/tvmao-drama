@@ -25,7 +25,7 @@ export function ModelCenterPage() {
   const [editing, setEditing] = useState<ModelView | null>(null);
   const [form] = Form.useForm<ModelFormValues>();
   const { data = [], isLoading } = useQuery({ queryKey: ['settings-models'], queryFn: listModels });
-  const general = useQuery({ queryKey: ['settings-general'], queryFn: getGeneral });
+  const general = useQuery({ queryKey: ['settings-general'], queryFn: getGeneral, networkMode: 'always' });
 
   const replace = (m: ModelView) => {
     qc.setQueryData<ModelView[]>(['settings-models'], (old) => (old ?? []).map((x) => (x.id === m.id ? m : x)));

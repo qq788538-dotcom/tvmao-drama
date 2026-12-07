@@ -75,6 +75,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
+    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
     staleTime: 300_000,
   });
 
@@ -153,6 +154,11 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
 
   const submit = useCallback(async () => {
     if (phase !== 'edit' || wholeTooLong) return;
+    // 执行动作本身过上游闸：面板打开之后才切到云端（或状态未确认）时，不建节点、不切片不上传，给与 sidecar 同一句的说明。
+    if (gate.submitBlocked) {
+      message.warning(gate.blockedMessage);
+      return;
+    }
     const store = useCanvasStore.getState();
     const src = store.nodes.find((n) => n.id === nodeId);
     if (!src) return;
@@ -239,7 +245,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
     } finally {
       setProgressText('');
     }
-  }, [phase, wholeTooLong, nodeId, modelsQuery.data, ranges, wholeIntent, url, message, queryClient]);
+  }, [phase, wholeTooLong, nodeId, modelsQuery.data, ranges, wholeIntent, url, message, queryClient, gate.submitBlocked, gate.blockedMessage]);
 
   if (!show) return null;
 

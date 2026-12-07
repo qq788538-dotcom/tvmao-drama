@@ -133,6 +133,7 @@ export function VideoActionsBar({
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
+    networkMode: 'always', // 发往本机 sidecar：系统报告离线时不暂停
     staleTime: 300_000,
   });
 
