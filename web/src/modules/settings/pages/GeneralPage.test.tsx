@@ -13,6 +13,11 @@ vi.mock('../api', async (orig) => ({
   dataDirStatus: async () => ({ current: '/data', defaultDir: '/default', lastError: '数据目录迁移失败，仍在使用原目录：磁盘已满' }),
   appVersion: async () => '0.1.0',
 }));
+vi.mock('../accountApi', () => ({
+  getAccount: async () => ({ configured: false, status: 'signedOut', balanceAvailable: false }),
+  startLogin: vi.fn(),
+  logout: vi.fn(),
+}));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 
 import { dataDirChangeDialog, GeneralPage, pickDataDir } from './GeneralPage';
