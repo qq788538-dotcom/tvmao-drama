@@ -274,6 +274,58 @@ describe('AccountCard', () => {
   });
 });
 
+// 账号变化（退出、登录成功、换号）立即作废并重取上游状态和运行时模型列表，不靠轮询间隔：
+// 否则退出后画布节点最长 60 秒还显示旧账号的云端模型。
+describe('账号变化时刷新画布依赖的缓存', () => {
+  const inA: AccountView = { configured: true, status: 'signedIn', email: 'a@example.test', userId: '1001', balanceAvailable: true, balanceCredits: 1 };
+  const inB: AccountView = { ...inA, email: 'b@example.test', userId: '1002' };
+  const invalidated = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((c) => JSON.stringify((c[0] as { queryKey: unknown }).queryKey));
+  const setup = () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return { qc, spy: vi.spyOn(qc, 'invalidateQueries') };
+  };
+  const flush = () => act(async () => { await new Promise((r) => window.setTimeout(r, 20)); });
+
+  it('首次读到账号状态：不刷新', async () => {
+    mocks.get.mockResolvedValue(inA);
+    const { qc, spy } = setup();
+    renderCard(qc);
+    await screen.findByText('a@example.test');
+    expect(invalidated(spy)).not.toContain('["runtime-models"]');
+  });
+
+  it('退出登录成功：立即刷新 upstream-status 和 runtime-models', async () => {
+    mocks.get.mockResolvedValue(inA);
+    mocks.logout.mockResolvedValue(signedOut);
+    const { qc, spy } = setup();
+    renderCard(qc);
+    fireEvent.click(await screen.findByRole('button', { name: /退出登录/ }));
+    await waitFor(() => expect(invalidated(spy)).toEqual(expect.arrayContaining(['["upstream-status"]', '["runtime-models"]'])));
+  });
+
+  it('登录完成（轮询到未登录→已登录）：立即刷新', async () => {
+    mocks.get.mockResolvedValueOnce(signedOut).mockResolvedValue(inA);
+    const { qc, spy } = setup();
+    renderCard(qc);
+    await screen.findByRole('button', { name: /登\s*录/ });
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await screen.findByText('a@example.test');
+    await flush();
+    expect(invalidated(spy)).toEqual(expect.arrayContaining(['["upstream-status"]', '["runtime-models"]']));
+  });
+
+  it('换号（已登录的 userId 变了）：立即刷新', async () => {
+    mocks.get.mockResolvedValueOnce(inA).mockResolvedValue(inB);
+    const { qc, spy } = setup();
+    renderCard(qc);
+    await screen.findByText('a@example.test');
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await screen.findByText('b@example.test');
+    await flush();
+    expect(invalidated(spy)).toEqual(expect.arrayContaining(['["upstream-status"]', '["runtime-models"]']));
+  });
+});
+
 describe('accountRefetchInterval', () => {
   it('登录中 0.5 秒轮询（回调完成到卡片更新不超过 2 秒），已登录 60 秒刷新，其余不轮询', () => {
     expect(PENDING_POLL_MS).toBeLessThanOrEqual(500);
