@@ -90,6 +90,10 @@ func (h *CanvasGenHandler) Submit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, durErr.Error())
 			return
 		}
+		// 提交闸拒绝：云端模式 409 加说明，模式无法确定 503，都不是网关故障。
+		if writeSubmitGate(w, err) {
+			return
+		}
 		// 存储已满：提交时拦（产物落库永远放行），409 与上传闸同语义，
 		// 前端透出 error 文案即可行动（清理素材）。
 		if errors.Is(err, generation.ErrStorageQuotaExceeded) {

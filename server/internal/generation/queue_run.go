@@ -3,10 +3,12 @@ package generation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"time"
 
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/lifecycle"
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 )
 
 // 队列的执行端与接管。
@@ -46,6 +48,11 @@ func (s *Service) RunQueueWorker(ctx context.Context) {
 func (s *Service) pumpQueueOnce() {
 	if s.draining() {
 		return // 正在关闭：不再领取
+	}
+	// 只有确定是自填才领取：云端模式下排队的任务是按自填提交的，要等切回自填再执行；
+	// 模式无法确定时什么都不做（不领取、不判失败、不退款），等下一轮再看。
+	if s.modeGate() != models.GateCustom {
+		return
 	}
 	// 到点的 retry_pending 先放回 queued（v5 §4.2：并入同一次 pump，不新增 worker），
 	// 本轮领取立刻能把它们抢走。
@@ -108,6 +115,14 @@ func (s *Service) runQueuedTask(task Task, lease int64) {
 
 	plan, err := s.prepareExecution(ctx, task.UserID, snap.ModelID, snap.Inputs, snap.Note, snap.PresetKey, snap.PresetParams)
 	if err != nil {
+		// 领取之后才发现模式变成了云端（领取与执行之间切换）：任务是按自填提交的，不判失败退款、不发请求，
+		// 放回队列等切回自填。没碰过上游，重排没有重复扣费的风险。
+		if errors.Is(err, models.ErrCloudModeUnsupported) || errors.Is(err, models.ErrUpstreamModeUnknown) {
+			if ok, rerr := s.repo.RequeueStale(task.ID, lease); rerr != nil || !ok {
+				log.Printf("[gen-queue] task=%d 云端模式下放回队列失败 ok=%v err=%v", task.ID, ok, rerr)
+			}
+			return
+		}
 		// 准备阶段失败（模型被停用、key 没配、参考图取不到…）——还没碰上游，
 		// 直接失败退款即可，不存在重复扣费的风险。
 		log.Printf("[gen-queue] task=%d 准备执行失败: %v", task.ID, err)
@@ -138,6 +153,9 @@ func (s *Service) failQueuedTask(task Task, lease int64, reason string) {
 func (s *Service) RecoverStaleQueueTasks() {
 	if s.draining() {
 		return
+	}
+	if s.modeGate() == models.GateUnknown {
+		return // 模式无法确定：不接管、不重排、不退款，等下一轮
 	}
 	tasks, err := s.repo.ListStaleRunning(s.staleSec())
 	if err != nil {
@@ -190,8 +208,27 @@ func (s *Service) RecoverStaleQueueTasks() {
 // 没有这道兜底，模型被删/上限配成 0/队列永远排不上的任务会永久卡在 queued，
 // 冻结的钱再也回不来。
 func (s *Service) SweepStuckQueued() {
+	gate := s.modeGate()
+	if gate == models.GateUnknown {
+		return // 模式无法确定：不判超时、不退款，等下一轮
+	}
+	// 切回自填的时刻读不出或解析不了：不知道有没有暂停，这一轮什么都不做（不判超时、不退款），下一轮再看。
+	paused, err := s.queuePausedSinceCustom()
+	if err != nil {
+		log.Printf("[gen-queue] 读切回自填时刻失败，本轮不巡检排队超时: %v", err)
+		return
+	}
 	// 先兜住"根本没进队列"的那批：它们连下面这条扫描都够不着。
 	s.sweepSinklessQueued()
+
+	// 云端模式下排队的任务在等切回自填，不是卡住：不判失败退款。
+	if gate == models.GateCloud {
+		return
+	}
+	// 切回自填之后的一个超时时长之内，云端期间的暂停不计入滞留。
+	if paused {
+		return
+	}
 
 	tasks, err := s.repo.ListQueuedOlderThan(s.queueStuckSec(), 100)
 	if err != nil {

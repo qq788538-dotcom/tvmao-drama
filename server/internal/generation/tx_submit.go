@@ -27,6 +27,9 @@ import (
 // 崩溃/失败语义：任何一步失败调用方回滚 → 无孤儿行、无孤儿冻结；
 // 余额不足原样透传 billing.ErrInsufficientBalance（errors.Is 可判）。
 func (s *Service) SubmitTx(ctx context.Context, tx *sql.Tx, input SubmitInput) (*SubmitResult, error) {
+	if err := s.SubmitGate(); err != nil {
+		return nil, err
+	}
 	if len(input.Sink) == 0 {
 		return nil, errors.New("SubmitTx 只接受带 sink 的队列任务；sinkless 直连请走 Submit")
 	}

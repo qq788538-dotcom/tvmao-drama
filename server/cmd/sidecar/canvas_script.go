@@ -10,7 +10,6 @@ import (
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/canvasscript"
 	apphttp "github.com/qq788538-dotcom/tvmao-drama/server/internal/http"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
-	"github.com/qq788538-dotcom/tvmao-drama/server/internal/settings"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/skillbundle"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/skillruntime"
 )
@@ -20,7 +19,7 @@ const skillMaxIterations = 40
 
 // wireCanvasScript 装配脚本节点：释放内置 Skill、找内置 Python、启动回收与 worker。
 // 找不到 Python 不阻止启动，只打印警告；任务执行时以“内置 Python 运行时缺失”失败。
-func wireCanvasScript(ctx context.Context, conn *sql.DB, dataDir, pythonHome string) (*apphttp.CanvasScriptHandler, []<-chan struct{}, error) {
+func wireCanvasScript(ctx context.Context, conn *sql.DB, dataDir, pythonHome string, envs ...upstreamEnv) (*apphttp.CanvasScriptHandler, []<-chan struct{}, error) {
 	runtimeDir := filepath.Join(dataDir, "runtime")
 	skillsDir, err := skillbundle.Extract(filepath.Join(runtimeDir, "skills"))
 	if err != nil {
@@ -47,7 +46,7 @@ func wireCanvasScript(ctx context.Context, conn *sql.DB, dataDir, pythonHome str
 	shellFactory := skillruntime.RestrictedShellFactory(skillruntime.RestrictedShellConfig{Python: python})
 	rt := skillruntime.NewRuntime(catalog, workspace, nil, skillMaxIterations, shellFactory)
 
-	settingsRepo := settings.NewSQLiteRepository(conn)
+	settingsRepo := firstEnv(envs).settings(conn)
 	svc := canvasscript.NewService(conn, settingsRepo, models.NewSQLiteRepository(conn), settingsUpstreamKey{settings: settingsRepo}, rt)
 	if err := svc.RecoverOnStartup(ctx); err != nil {
 		wcancel()

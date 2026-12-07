@@ -122,6 +122,31 @@ func TestBackboneOwnUpstreamWithTrailingV1(t *testing.T) {
 	}
 }
 
+type cloudModeSettings struct{ stubSettings }
+
+func (cloudModeSettings) UpstreamMode() (models.ModeState, error) {
+	return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCloud}, CloudConfigured: true, CloudSignedIn: true, CloudUserID: "u-1"}, nil
+}
+
+// 云端模式下 Agent 不走云端：返回哨兵错误，全局和模型独立上游都收不到任何请求。
+func TestBackboneCloudModeReturnsSentinelWithoutRequests(t *testing.T) {
+	global, own := newChatUpstream(t), newChatUpstream(t)
+	_, err := BuildPlannerForUser(context.Background(), 1, PlannerDeps{
+		Backbones:   &stubBackboneRepo{active: &BackboneModel{ModelName: "gpt-x", MaxTokens: 100}},
+		Settings:    cloudModeSettings{stubSettings{base: global.srv.URL}},
+		UpstreamKey: stubKeyResolver{key: "sk-global"},
+		Models:      stubModels{cfg: &models.ModelConfig{ModelID: "gpt-x", UpstreamBaseURL: own.srv.URL, UpstreamAPIKey: "sk-own"}},
+	})
+	if !errors.Is(err, models.ErrCloudModeUnsupported) {
+		t.Fatalf("got %v", err)
+	}
+	for name, u := range map[string]*chatUpstream{"全局": global, "独立": own} {
+		if a, _ := u.calls(); len(a) != 0 {
+			t.Fatalf("%s上游不该收到请求: %v", name, a)
+		}
+	}
+}
+
 // 查模型行遇到 ErrNotFound 以外的错误时直接失败，不静默回落全局账号。
 func TestBackboneModelLookupErrorDoesNotFallBackToGlobal(t *testing.T) {
 	global := newChatUpstream(t)

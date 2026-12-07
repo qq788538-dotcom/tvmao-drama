@@ -3,10 +3,12 @@ import {
   Alert, App as AntApp, Button, Card, Collapse, Descriptions, Drawer, Form, Input, InputNumber, Segmented, Select, Space, Switch, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import { useMutation, useQuery, useQueryClient, type UseMutationResult } from '@tanstack/react-query';
-import { errorText, listModels, patchModel, restoreModel, SettingsApiError, testModelConnections, type ModelConnectionResult, type ModelPatch, type ModelView } from '../api';
+import { errorText, getGeneral, listModels, patchModel, restoreModel, SettingsApiError, testModelConnections, type ModelConnectionResult, type ModelPatch, type ModelView } from '../api';
 import { invalidateAfterSettingsChange } from '../invalidate';
 import { ReadonlyJson } from '../components/ReadonlyJson';
 import { UpstreamCard } from '../components/UpstreamCard';
+import { UpstreamModeCard } from '../components/UpstreamModeCard';
+import { CloudModelsCard } from '../components/CloudModelsCard';
 import { RestoreDefaultButton } from '../components/RestoreDefaultButton';
 import { BASE_URL_HINT } from '../components/hints';
 import { filterModels, formToPatch, MODEL_FIELD_LABELS, modelToForm, TYPE_OPTIONS, upstreamFieldErrors, type ModelFormValues } from './modelForm';
@@ -23,6 +25,7 @@ export function ModelCenterPage() {
   const [editing, setEditing] = useState<ModelView | null>(null);
   const [form] = Form.useForm<ModelFormValues>();
   const { data = [], isLoading } = useQuery({ queryKey: ['settings-models'], queryFn: listModels });
+  const general = useQuery({ queryKey: ['settings-general'], queryFn: getGeneral, networkMode: 'always' });
 
   const replace = (m: ModelView) => {
     qc.setQueryData<ModelView[]>(['settings-models'], (old) => (old ?? []).map((x) => (x.id === m.id ? m : x)));
@@ -101,8 +104,18 @@ export function ModelCenterPage() {
 
   const rows = filterModels(data, type, keyword);
   const upstreamMode = Form.useWatch('upstreamMode', form);
+  // 云端模式：模型来自云端，网关地址、API Key、单个模型的独立上游都不出现（本地模型表在这个模式下不起作用）。
+  if (general.data?.upstreamMode === 'cloud') {
+    return (
+      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        <UpstreamModeCard />
+        <CloudModelsCard />
+      </Space>
+    );
+  }
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <UpstreamModeCard />
       <UpstreamCard />
       <Card title="模型中心">
         <Typography.Paragraph type="secondary">

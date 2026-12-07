@@ -49,7 +49,13 @@ type app struct {
 // 画布变更广播（canvas_changed）依赖 Agent Hub，Hub 在 run() 里 wireAgent 之后才存在：
 // 这里构造的 handler 与生成回写都先不带 Notifier，由 run() 用 SetChangeNotifier 补注入。
 // 生成后台循环不在这里启动，由 run() 在 HTTP 就绪前用可取消的 ctx 调 a.gen.Gen.StartBackground。
-func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dataDir, version string) (*app, error) {
+//
+// env 是上游模式需要的云端账号，不传等于没接云端（所有上游都是自填）。
+func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dataDir, version string, envs ...upstreamEnv) (*app, error) {
+	env := firstEnv(envs)
+	// 上游模式在这里一次性初始化成显式值：此后任何写入口（清 Key、清模型独立上游…）都不会再把模式推断成 cloud。
+	env.initMode(conn)
+	catalog := env.catalog(conn)
 	signer := apphttp.NewMediaSigner(storage)
 	// 对象存储（用户自配 TOS/OSS）：本机视频/音频经它交给上游。
 	publisher := objectstore.NewPublisher(settings.NewSQLiteRepository(conn), storage, nil)
@@ -68,6 +74,8 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 		Assets:    assetsRepo,
 		Reclaimer: libraryReclaimer{orphans: orphans},
 		Signer:    signer,
+		Env:       env,
+		Catalog:   catalog,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("装配生成链路: %w", err)
@@ -99,7 +107,7 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 	genW.Gen.SetMediaPublisher(publisher)
 
 	// ── 用户端接口 ──
-	settingsRepo := settings.NewSQLiteRepository(conn)
+	settingsRepo := env.settings(conn)
 	modelsRepo := models.NewSQLiteRepository(conn)
 	aiCharactersRepo := aicharacters.NewSQLiteRepository(conn)
 	charImages := aicharacters.NewImageCache(aiCharactersRepo, aicharacters.EmbeddedImages(), charImageStore{storage})
@@ -122,12 +130,14 @@ func wire(conn *sql.DB, storage *assets.LocalStorage, auth localauth.Config, dat
 	cliStore := cliapi.WithChangeNotifier(projectsRepo, hub)
 	deps.CLI = apphttp.NewCLIHandler(
 		cliapi.NewService(cliStore, signer.Sign).
-			WithGeneration(genW.CanvasGen, modelsRepo).
+			// 模型查找走目录：云端模式下云端独有的模型 ID 也查得到，提交时由生成入口给出「云端模式暂不支持」，而不是「模型不存在」。
+			WithGeneration(genW.CanvasGen, catalog).
 			// 合规校验复用网页那一个 library.SeedanceService：状态挂在 object_key 上，两条路共用一份。
 			WithSeedance(librarySeedanceSvc, storage),
 		cliapi.NewSQLiteIdempotency(conn),
 	)
-	deps.CLIModel = apphttp.NewCLIModelHandler(modelsRepo)
+	// miaoju 列模型走同一个目录，看到的和网页一致：自填是本地模型，云端是云端的列表。
+	deps.CLIModel = apphttp.NewCLIModelHandler(catalog)
 	deps.CLIAsset = apphttp.NewCLIAssetHandler(assetHandler, assetsRepo, signer)
 
 	// 后处理（去字幕/转高清/转白模）直接入生成管线。

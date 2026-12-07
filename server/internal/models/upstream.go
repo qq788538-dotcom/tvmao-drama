@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -23,25 +24,38 @@ func (m *ModelConfig) HasOwnUpstream() bool {
 	return m != nil && strings.TrimSpace(m.UpstreamBaseURL) != "" && strings.TrimSpace(m.UpstreamAPIKey) != ""
 }
 
-// ResolveUpstream 是调上游时取地址与 Key 的唯一入口（支持每模型独立上游）。
+// ResolveUpstream 是调上游时取目标的唯一入口（支持每模型独立上游）。
 //
-// 模型两项都配了就用模型自己的；否则（含 m == nil，即调用与具体模型无关）读全局
-// settings.base_domain + settings.upstream_api_key。返回值可能为空串，由调用方按各自
-// 场景报“未配置”；err 只表示读全局配置失败。
-func ResolveUpstream(m *ModelConfig, global UpstreamSettings) (baseURL, apiKey string, err error) {
+// global 同时实现了 ModeSource 且当前是云端模式时，返回 CloudUpstream（模型的独立上游和全局地址、Key 都不看）。
+// 否则返回 CustomUpstream，与加上游模式之前一样：模型两项都配了就用模型自己的；否则（含 m == nil，
+// 即调用与具体模型无关）读全局 settings.base_domain + settings.upstream_api_key。
+// custom 目标的地址和 Key 可能为空串，由调用方按各自场景报“未配置”；err 只表示读配置失败。
+func ResolveUpstream(m *ModelConfig, global UpstreamSettings) (UpstreamTarget, error) {
+	if src, ok := global.(ModeSource); ok {
+		st, err := src.UpstreamMode()
+		switch GateOf(st, err) {
+		case GateCloud:
+			return CloudUpstream{UserID: st.CloudUserID}, nil
+		case GateUnknown:
+			// 模式读不出来：不能退回自填（那会把云端用户的请求发到自填网关），错误里带原因，用户看到的是 ErrUpstreamModeUnknown。
+			return nil, fmt.Errorf("%w: %v", ErrUpstreamModeUnknown, err)
+		}
+	}
 	if m.HasOwnUpstream() {
-		return NormalizeUpstreamBaseURL(m.UpstreamBaseURL), strings.TrimSpace(m.UpstreamAPIKey), nil
+		return CustomUpstream{BaseURL: NormalizeUpstreamBaseURL(m.UpstreamBaseURL), APIKey: strings.TrimSpace(m.UpstreamAPIKey)}, nil
 	}
 	if global == nil {
-		return "", "", errors.New("全局上游配置未接入")
+		return nil, errors.New("全局上游配置未接入")
 	}
-	if baseURL, err = global.Get(SettingBaseDomain); err != nil {
-		return "", "", err
+	baseURL, err := global.Get(SettingBaseDomain)
+	if err != nil {
+		return nil, err
 	}
-	if apiKey, err = global.Get(SettingUpstreamAPIKey); err != nil {
-		return "", "", err
+	apiKey, err := global.Get(SettingUpstreamAPIKey)
+	if err != nil {
+		return nil, err
 	}
-	return NormalizeUpstreamBaseURL(baseURL), apiKey, nil
+	return CustomUpstream{BaseURL: NormalizeUpstreamBaseURL(baseURL), APIKey: apiKey}, nil
 }
 
 // NormalizeUpstreamBaseURL 去掉地址首尾空白、末尾的 "/" 和一段 "/v1"（不区分大小写）。
@@ -75,6 +89,14 @@ type globalWithKey struct {
 	key func() (string, error)
 }
 
+// UpstreamMode 把模式来源透传出去：包一层之后 ResolveUpstream 仍能看到模式。底层没有模式来源时一律是 custom。
+func (g globalWithKey) UpstreamMode() (ModeState, error) {
+	if src, ok := g.s.(ModeSource); ok {
+		return src.UpstreamMode()
+	}
+	return ModeState{ModeDecision: ModeDecision{Mode: ModeCustom}}, nil
+}
+
 func (g globalWithKey) Get(k string) (string, error) {
 	if k == SettingUpstreamAPIKey && g.key != nil {
 		return g.key()
@@ -102,4 +124,11 @@ func (r *SQLiteRepository) SetUpstream(id int64, baseURL, apiKey string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// AnyOwnUpstream 报告是否有任何模型单独配置了上游。上游模式的推断用它判断"这个数据目录是否填过 Key"。
+func (r *SQLiteRepository) AnyOwnUpstream() (bool, error) {
+	var n int
+	err := r.db.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM model_configs WHERE upstream_base_url != '' AND upstream_api_key != '' LIMIT 1)`).Scan(&n)
+	return n > 0, err
 }

@@ -35,6 +35,38 @@ type ModelLookup interface {
 	GetByModelID(modelID string) (*models.ModelConfig, error)
 }
 
+// SubmitGater 是模型目录、合规校验服务等对象可选的提交闸（models.CheckSubmitGate 的转发）。
+type SubmitGater interface{ SubmitGate() error }
+
+// GateError 把提交闸的两种拒绝翻成 CLI 错误，所有会建任务的 CLI 入口共用：
+// 云端模式是不可重试的 INVALID_ARGUMENT（落 UPSTREAM_UNAVAILABLE 会被 CLI 当瞬时故障自动重试），正文是那句云端模式说明；
+// 模式无法确定是可重试的 UPSTREAM_UNAVAILABLE，正文是「暂时无法确认上游模式」。不是闸的错误返回 false。
+func GateError(err error) (*Error, bool) {
+	switch {
+	case errors.Is(err, models.ErrCloudModeUnsupported):
+		return New(CodeInvalidArgument, models.ErrCloudModeUnsupported.Error()).WithCause(err), true
+	case errors.Is(err, models.ErrUpstreamModeUnknown):
+		return New(CodeUpstreamUnavailable, models.ErrUpstreamModeUnknown.Error()).WithCause(err), true
+	}
+	return nil, false
+}
+
+// checkGate 在 g 带提交闸时先过闸；g 没有闸（单测里的假实现）视为放行。
+func checkGate(g any) error {
+	sg, ok := g.(SubmitGater)
+	if !ok {
+		return nil
+	}
+	err := sg.SubmitGate()
+	if err == nil {
+		return nil
+	}
+	if ge, ok := GateError(err); ok {
+		return ge
+	}
+	return err
+}
+
 // WithGeneration 注入生成依赖。分开设置而不是塞进 NewService，是为了让只读
 // 场景（如未来的只读 API）不必构造整条生成链。
 func (s *Service) WithGeneration(gen Enqueuer, mdl ModelLookup) *Service {
@@ -68,6 +100,10 @@ type RunStatus struct {
 func (s *Service) RunNode(ctx context.Context, userID, projectID int64, nodeID string, req RunRequest) (RunResponse, error) {
 	if s.gen == nil || s.models == nil {
 		return RunResponse{}, New(CodeInternal, "生成能力未配置")
+	}
+	// 提交闸先于查项目、查节点、查模型：云端模式和模式无法确定都在这里拒绝，不碰任何东西。
+	if err := checkGate(s.models); err != nil {
+		return RunResponse{}, err
 	}
 	if _, err := s.project(userID, projectID); err != nil {
 		return RunResponse{}, err
@@ -192,6 +228,10 @@ func (s *Service) RunNode(ctx context.Context, userID, projectID int64, nodeID s
 		PresetParams: presetParams,
 	})
 	if err != nil {
+		// 提交闸在入队时再拒绝一次（过了入口的闸到入队之间模式变了）：同一套翻译。
+		if ge, ok := GateError(err); ok {
+			return RunResponse{}, ge
+		}
 		// 存储已满：用户清理素材可自解，归 INVALID_ARGUMENT（不可重试）——
 		// 落 UPSTREAM_UNAVAILABLE 会被 CLI 当瞬时故障重试，重试改变不了配额。
 		if errors.Is(err, generation.ErrStorageQuotaExceeded) {

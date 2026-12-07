@@ -7,7 +7,6 @@ import {
   LightControlPresetPublic,
   currentProjectId,
   fetchLightControlConfig,
-  listRuntimeModels,
   submitCanvasTask,
   uploadAsset,
   type UISchemaField,
@@ -18,6 +17,7 @@ import { buildDynamicInputs, buildImageGenerationInputs } from '../utils/generat
 import { LightSphere } from './LightSphere';
 import { mediaCrossOrigin } from '../utils/mediaCrossOrigin';
 import { buildLightPresetParams, hasLightDirtyState } from './lightParams';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 interface Props {
   /** 源图片节点：新的 gen-image 节点铺在它右侧并连线 */
@@ -69,11 +69,7 @@ export function LightPanel({ sourceNodeId, onClose }: Props) {
     staleTime: 300_000,
   });
   // 模型 uiSchema 从模型目录反查（与 GenImageNode 同 queryKey 共享缓存）。
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
 
   const cfg = configQuery.data;
   // 模型取后台配置第一个（面板不提供模型选择；要换模型可在生成后的节点上换）。

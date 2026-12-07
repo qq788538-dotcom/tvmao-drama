@@ -52,7 +52,16 @@ export interface GeneralSettings {
   apiKeyMasked: string;
   /** 设置页"还没有账号"的申请链接，由 sidecar 给出。 */
   signupUrl?: string;
+  /** 当前生效的上游模式。没有这个字段的旧 sidecar 等同 custom。 */
+  upstreamMode?: UpstreamMode;
+  /** 模式来自用户的显式选择（而不是推断）。 */
+  upstreamModeExplicit?: boolean;
+  /** sidecar 配置了云端地址；没配时不能切到云端。 */
+  cloudConfigured?: boolean;
+  /** 库里存着 cloud，但现在没有配置云端，已按 custom 处理。 */
+  cloudMissing?: boolean;
 }
+export type UpstreamMode = 'cloud' | 'custom';
 export interface UpstreamUpdate {
   baseDomain?: string;
   apiKey?: string;
@@ -60,6 +69,8 @@ export interface UpstreamUpdate {
 }
 export const getGeneral = () => request<GeneralSettings>('GET', '/general');
 export const updateUpstream = (u: UpstreamUpdate) => request<GeneralSettings>('PUT', '/upstream', u);
+/** 显式选择上游模式并存下来；只切模式，不动已填的地址和 API Key。 */
+export const setUpstreamMode = (mode: UpstreamMode) => request<GeneralSettings>('PUT', '/upstream-mode', { mode });
 export const restoreBaseDomain = () => request<GeneralSettings>('POST', '/upstream/base-domain/restore-default');
 /** 所选数据目录的状态：empty → 迁移过去；existing → 已有喵剧数据，可直接使用（不迁移）。非空且无关时接口返回 400。 */
 export type DataDirTargetState = 'empty' | 'existing';

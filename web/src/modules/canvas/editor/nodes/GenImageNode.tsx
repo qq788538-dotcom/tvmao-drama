@@ -29,7 +29,6 @@ import {
 import { NodeShell } from '../NodeShell';
 import {
   fetchGenImagePresets,
-  listRuntimeModels,
   submitCanvasTask,
   pollCanvasTaskUntilDone,
   uploadAsset,
@@ -61,6 +60,7 @@ import { ThumbImg } from '../ThumbImg';
 import { pickRefUploadForNode } from '../utils/uploadRefPicker';
 import { renderRejected } from '../utils/rejectedFiles';
 import { inputLimitViolation } from '../utils/inputLimits';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 export function GenImageNode({ id }: { id: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === id));
@@ -106,11 +106,9 @@ export function GenImageNode({ id }: { id: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
+  // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
+  const gate = useUpstreamGate();
 
   // 提示词预设配置（后台「绘图预设设置」维护）。低频变化，5 分钟内画布上所有
   // gen-image 节点共享一份缓存；未配置时后端返回空数组，菜单入口自然不渲染。
@@ -174,6 +172,8 @@ export function GenImageNode({ id }: { id: string }) {
     (node.settings?.modelId as string | undefined) ?? imageModels[0]?.modelId ?? '';
   const selectedModel = imageModels.find((m) => m.modelId === selectedModelId);
   const uiSchema: ModelUISchema = selectedModel?.uiSchema ?? {};
+  const hasExplicitModel = Boolean(node.settings?.modelId);
+  const selectedModelKnown = Boolean(selectedModel);
 
   // ── 提示词预设 ────────────────────────────────────────────────────────────
   // 整套功能绑模型：当前选中模型命中配置的 models 列表才显示菜单入口。
@@ -408,12 +408,16 @@ export function GenImageNode({ id }: { id: string }) {
     // 多角度保留 key 不归绘图预设的模型绑定管（它有自己的启用列表），这条
     // 「模型不命中就清预设」的清理对它不适用——不特判会把角度参数悄悄抹掉。
     if (promptPresetKey === MULTI_ANGLE_PRESET_KEY) return;
+    // 只有用户在这个节点上显式选了一个目录里存在的模型、而它没绑定预设，才算「切模型」。
+    // 沿用默认模型（没存 modelId）的节点，或存的模型不在当前目录里：模型列表变了（切换上游模式、云端目录刷新）
+    // 不是用户换了模型，不能因此改写节点已保存的预设，切回去也得还在。
+    if (!hasExplicitModel || !selectedModelKnown) return;
     if (presetsConfig.models.includes(selectedModelId)) return;
     // presetParams 跟着 chip 一起清：参数是预设的从属，预设没了参数没有意义。
     updateNodeSettings(id, { promptPreset: undefined, presetParams: undefined });
     // 预设选择是低频动作，直接整节点落库，不走 1.5s 防抖（防抖是给连续打字的）。
     persistNodeById(id);
-  }, [presetsConfig, promptPresetKey, selectedModelId, id, updateNodeSettings]);
+  }, [presetsConfig, promptPresetKey, selectedModelId, hasExplicitModel, selectedModelKnown, id, updateNodeSettings]);
 
   // 预设的图片数约束：对照上游连线图片数，不满足就禁用生成按钮并给出灰字原因。
   // maxImages 可以是 0（纯文生图预设不许连图），所以判定必须用 typeof 而不是真值。
@@ -1053,15 +1057,18 @@ export function GenImageNode({ id }: { id: string }) {
             <div className="relative">
               <PillButton
                 active={openPopover === 'model'}
-                onClick={() => setOpenPopover((p) => (p === 'model' ? null : 'model'))}
+                onClick={() => (gate.signInRequired ? gate.openAccount() : setOpenPopover((p) => (p === 'model' ? null : 'model')))}
               >
                 <BarChart3 size={12} className="text-muted-foreground" />
-                <span className="truncate max-w-[120px]">{selectedModel?.name ?? '选择模型'}</span>
+                <span className="truncate max-w-[120px]">{gate.signInRequired ? CLOUD_SIGN_IN_LABEL : (selectedModel?.name ?? '选择模型')}</span>
               </PillButton>
               {openPopover === 'model' && (
                 <Popover onClose={() => setOpenPopover(null)} width={420}>
+                  {gate.stale && gate.notice && imageModels.length > 0 && (
+                    <div className="px-3 py-2 text-[11px] text-amber-500">{gate.notice}</div>
+                  )}
                   {imageModels.length === 0 && (
-                    <div className="px-3 py-2 text-[11px] text-muted-foreground">未配置图片模型</div>
+                    <div className="px-3 py-2 text-[11px] text-muted-foreground">{gate.notice || '未配置图片模型'}</div>
                   )}
                   {imageModels.map((m) => (
                     <PopoverItem
@@ -1266,7 +1273,7 @@ export function GenImageNode({ id }: { id: string }) {
             {/* 禁用原因即显（mouseEnterDelay=0）——原生 title 要悬停 ~1s 且 disabled 上
                 行为不一，用户发现不了原因；disabled 按钮不派发鼠标事件，须包 span 接管 hover */}
             <Tooltip
-              title={isGenerating ? '生成中…' : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : imagesHint}
+              title={isGenerating ? '生成中…' : gate.submitBlocked ? gate.submitHint : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : imagesHint}
               mouseEnterDelay={0}
               placement="top"
             >
@@ -1274,7 +1281,7 @@ export function GenImageNode({ id }: { id: string }) {
                 <button
                   onClick={(e) => { e.stopPropagation(); handleGenerate(); }}
                   onMouseDown={(e) => e.stopPropagation()}
-                  disabled={!selectedModelId || !hasPrompt || isGenerating || !imagesOk}
+                  disabled={!selectedModelId || !hasPrompt || isGenerating || !imagesOk || gate.submitBlocked}
                   className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center border-none shrink-0"
                   aria-label="生成"
                 >

@@ -9,7 +9,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
+	"github.com/qq788538-dotcom/tvmao-drama/server/internal/settings"
 )
 
 type connResult struct {
@@ -135,6 +138,41 @@ func TestTestConnection_OwnUpstreamIsolated(t *testing.T) {
 	}
 	if globalHits != 1 || !res["canvas-gpt-5.5"].OK {
 		t.Fatalf("global hits=%d %+v", globalHits, res["canvas-gpt-5.5"])
+	}
+}
+
+// cloudModeRepo 是云端模式下的设置仓库：读写照旧，另外报告当前是 cloud 模式。
+type cloudModeRepo struct{ *settings.SQLiteRepository }
+
+func (cloudModeRepo) UpstreamMode() (models.ModeState, error) {
+	return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCloud, Explicit: true}, CloudConfigured: true, CloudSignedIn: true, CloudUserID: "u-1"}, nil
+}
+
+// 云端模式下连接测试不连任何网关：每个模型都带哨兵错误的可读原因，上游一个请求都收不到。
+func TestTestConnection_CloudModeReturnsSentinelWithoutRequests(t *testing.T) {
+	e := newSCEnv(t)
+	var hits int32
+	srv := upstreamStub(&hits, nil, "gpt-image-2")
+	defer srv.Close()
+	_ = e.settings.Set("base_domain", srv.URL)
+	_ = e.settings.Set("upstream_api_key", "sk-global")
+	if err := e.models.SetUpstream(e.ids["gpt-image-2"], srv.URL, "sk-own"); err != nil {
+		t.Fatal(err)
+	}
+	d := e.deps()
+	d.Settings = cloudModeRepo{e.settings}
+	r := chi.NewRouter()
+	mountSettingsCenter(r, d)
+	e.handler = r
+
+	res := runTestConn(t, e)
+	for id, c := range res {
+		if c.OK || c.Message != models.ErrCloudModeUnsupported.Error() {
+			t.Fatalf("%s: %+v", id, c)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("云端模式下不该连任何网关，收到 %d 个请求", hits)
 	}
 }
 

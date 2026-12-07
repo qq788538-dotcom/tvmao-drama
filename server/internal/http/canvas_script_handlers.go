@@ -55,6 +55,10 @@ type canvasScriptSubmitBody struct {
 }
 
 func (h *CanvasScriptHandler) Submit(w nethttp.ResponseWriter, r *nethttp.Request) {
+	// 提交闸先于解析请求体：云端模式 409，模式无法确定 503。
+	if err := h.svc.SubmitGate(); err != nil && writeSubmitGate(w, err) {
+		return
+	}
 	var body canvasScriptSubmitBody
 	r.Body = nethttp.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -67,6 +71,9 @@ func (h *CanvasScriptHandler) Submit(w nethttp.ResponseWriter, r *nethttp.Reques
 	}
 	taskID, err := h.svc.Submit(r.Context(), userIDFromContext(r.Context()), body.ProjectID, body.NodeID, body.Style, body.Script, body.DurationSec, body.Model, nil)
 	if err != nil {
+		if writeSubmitGate(w, err) {
+			return
+		}
 		var ue *canvasscript.UserError
 		if errors.As(err, &ue) {
 			canvasScriptError(w, nethttp.StatusBadRequest, ue.Msg)

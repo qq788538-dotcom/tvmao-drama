@@ -14,15 +14,15 @@
 import { redactSecrets } from '@/shared/redact';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as AntApp } from 'antd';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, Loader2, X } from 'lucide-react';
 import {
-  listRuntimeModels,
   uploadAsset,
   currentProjectId,
 } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -70,11 +70,8 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
 
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿重拍模型(写死 RESHOOT_MODEL_ID)
   // 的 uiSchema 铺默认参数。模型中心没配它时工具条已拦,这里兜底再查一次。
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 300_000,
-  });
+  const gate = useUpstreamGate();
+  const modelsQuery = useRuntimeModels(300_000);
 
   useEffect(() => {
     if (!show) return;
@@ -146,17 +143,22 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
   const submitTip = wholeTooLong
     ? `源视频超过 ${RESHOOT_WHOLE_MAX_SEC} 秒,请在时间轴上点选要重拍的片段`
     : !modelReady
-      ? `模型中心未配置 ${RESHOOT_MODEL_ID}`
+      ? gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : `模型中心未配置 ${RESHOOT_MODEL_ID}`
       : null;
 
   const submit = useCallback(async () => {
     if (phase !== 'edit' || wholeTooLong) return;
+    // 执行动作本身过上游闸：面板打开之后才切到云端（或状态未确认）时，不建节点、不切片不上传，给与 sidecar 同一句的说明。
+    if (gate.submitBlocked) {
+      message.warning(gate.blockedMessage);
+      return;
+    }
     const store = useCanvasStore.getState();
     const src = store.nodes.find((n) => n.id === nodeId);
     if (!src) return;
     const model = (modelsQuery.data ?? []).find((m) => m.modelId === RESHOOT_MODEL_ID);
     if (!model) {
-      message.warning(`模型中心未配置 ${RESHOOT_MODEL_ID},无法使用片段重拍`);
+      message.warning(gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : `模型中心未配置 ${RESHOOT_MODEL_ID},无法使用片段重拍`);
       return;
     }
     setPhase('processing');
@@ -237,7 +239,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
     } finally {
       setProgressText('');
     }
-  }, [phase, wholeTooLong, nodeId, modelsQuery.data, ranges, wholeIntent, url, message, queryClient]);
+  }, [phase, wholeTooLong, nodeId, modelsQuery.data, ranges, wholeIntent, url, message, queryClient, gate.submitBlocked, gate.blockedMessage]);
 
   if (!show) return null;
 

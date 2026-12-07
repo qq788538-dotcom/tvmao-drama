@@ -12,11 +12,12 @@
 import { redactSecrets } from '@/shared/redact';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as AntApp } from 'antd';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, Loader2, X } from 'lucide-react';
-import { listRuntimeModels, uploadAsset, currentProjectId } from '@/shared/api';
+import { uploadAsset, currentProjectId } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -54,11 +55,8 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
   const dragRef = useRef<{ kind: DragKind; x0: number; sel0: ContinuationSelection } | null>(null);
 
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿续写模型的 uiSchema 铺默认参数。
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 300_000,
-  });
+  const gate = useUpstreamGate();
+  const modelsQuery = useRuntimeModels(300_000);
 
   useEffect(() => {
     if (!show) return;
@@ -126,13 +124,18 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
 
   const submit = useCallback(async () => {
     if (phase !== 'edit') return;
+    // 执行动作本身过上游闸：面板打开之后才切到云端（或状态未确认）时，不建节点、不切片不上传，给与 sidecar 同一句的说明。
+    if (gate.submitBlocked) {
+      message.warning(gate.blockedMessage);
+      return;
+    }
     const store = useCanvasStore.getState();
     const src = store.nodes.find((n) => n.id === nodeId);
     if (!src) return;
     const model = (modelsQuery.data ?? []).find((m) => m.modelId === CONTINUATION_MODEL_ID);
     if (!model) {
       // 入口按钮已拦过一次;走到这说明模型在打开面板后被后台下线,给同一句提示。
-      message.warning('模型中心未启用智能续写模型');
+      message.warning(gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : '模型中心未启用智能续写模型');
       return;
     }
     setPhase('processing');
@@ -187,7 +190,7 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
     } finally {
       setProgressText('');
     }
-  }, [phase, nodeId, modelsQuery.data, sel.start, sel.end, intent, url, message, queryClient]);
+  }, [phase, nodeId, modelsQuery.data, sel.start, sel.end, intent, url, message, queryClient, gate.submitBlocked, gate.blockedMessage]);
 
   if (!show) return null;
 

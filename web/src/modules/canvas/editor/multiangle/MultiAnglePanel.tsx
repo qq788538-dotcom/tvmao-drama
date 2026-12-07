@@ -6,7 +6,6 @@ import {
   MULTI_ANGLE_PRESET_KEY,
   MultiAngleZoom,
   fetchMultiAngleConfig,
-  listRuntimeModels,
   submitCanvasTask,
   type UISchemaField,
 } from '@/shared/api';
@@ -14,6 +13,7 @@ import { DEFAULT_SIZES, useCanvasStore } from '../store';
 import { persistNodeById } from '../persistence/canvasMutations';
 import { buildDynamicInputs, buildImageGenerationInputs } from '../utils/generationInputs';
 import { MultiAngleSphere } from './MultiAngleSphere';
+import { useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 // 左=全景、右=特写（往右拉近景别，球体中央图随之变大）。
 const ZOOM_ORDER: MultiAngleZoom[] = ['panorama', 'medium', 'closeup'];
@@ -48,11 +48,7 @@ export function MultiAnglePanel({ sourceNodeId, onClose }: Props) {
     staleTime: 300_000,
   });
   // 模型显示名/uiSchema 从模型目录反查（与 GenImageNode 同 queryKey 共享缓存）。
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
 
   const cfg = configQuery.data;
   const [presetKey, setPresetKey] = useState(''); // ''=自定义

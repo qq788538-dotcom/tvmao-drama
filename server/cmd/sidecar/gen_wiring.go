@@ -15,7 +15,6 @@ import (
 	apphttp "github.com/qq788538-dotcom/tvmao-drama/server/internal/http"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/projects"
-	"github.com/qq788538-dotcom/tvmao-drama/server/internal/settings"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/upstream"
 )
 
@@ -48,6 +47,10 @@ type genExternal struct {
 	Reclaimer generation.ObjectReclaimer
 	Signer    genMediaSigner
 	Notifier  genCanvasNotifier
+	// Env 是上游模式需要的云端账号，零值等于没接云端。
+	Env upstreamEnv
+	// Catalog 是按模式给出模型列表的目录；nil 时 /models 直接读本地模型表（单测）。
+	Catalog *models.ModelCatalog
 }
 
 type genWiring struct {
@@ -60,7 +63,7 @@ type genWiring struct {
 // wireGeneration 构造生成链路的全部对象并注册 canvas_node sink。不启动后台循环：
 // 调用方在 HTTP 就绪前调用 w.Gen.StartBackground(ctx)。
 func wireGeneration(conn *sql.DB, dataDir string, ext genExternal) (*genWiring, error) {
-	settingsRepo := settings.NewSQLiteRepository(conn)
+	settingsRepo := ext.Env.settings(conn)
 	modelsRepo := models.NewSQLiteRepository(conn)
 	projectsRepo := projects.NewSQLiteRepository(conn)
 
@@ -96,10 +99,16 @@ func wireGeneration(conn *sql.DB, dataDir string, ext genExternal) (*genWiring, 
 	}
 	cg.SetSnapshotSearcher(projectsRepo)
 
+	var runtimeModels interface {
+		List(onlyVisible bool) ([]models.ModelConfig, error)
+	} = modelsRepo
+	if ext.Catalog != nil {
+		runtimeModels = ext.Catalog
+	}
 	routes := apphttp.GenerationRoutes{
 		CanvasGen:  apphttp.NewCanvasGenHandler(cg, ext.Signer),
 		Generation: apphttp.NewGenerationHandler(gen, ext.Signer),
-		Models:     apphttp.NewRuntimeModelHandler(modelsRepo),
+		Models:     apphttp.NewRuntimeModelHandler(runtimeModels),
 	}
 	if ext.Assets != nil {
 		routes.Apply = apphttp.NewGenerationApplyHandler(gen, ext.Assets, ext.Signer, conn)

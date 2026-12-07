@@ -198,6 +198,10 @@ func (h *modelSettingsHandler) patch(w nethttp.ResponseWriter, r *nethttp.Reques
 		scWriteError(w, scValidation("upstream", "当前版本不支持单独配置上游"))
 		return
 	}
+	// 把独立上游改回使用全局会减少「已填上游」：模式无法确定时拒绝（503），先于任何写入。
+	if upstream != nil && upstream.baseURL == "" && upstream.apiKey == "" && rejectIfModeUnknown(w, h.d.Settings) {
+		return
+	}
 	if p.Enabled != nil && !*p.Enabled && m.Enabled {
 		refs, err := modelReferences(r.Context(), h.d)
 		if err != nil {

@@ -20,7 +20,8 @@ vi.mock('@/shared/api', async (importOriginal) => {
   return {
     ...actual,
     // thumbs.ts 走 api.post 换缩略图——stub 掉，否则 jsdom 里发真实 XHR。
-    api: { post: vi.fn() },
+    // 上游模式状态：自填模式。状态没返回之前提交按钮不可用，所以这里必须给出状态。
+    api: { post: vi.fn(), get: vi.fn().mockResolvedValue({ data: { data: [], upstream: { mode: 'custom', signedIn: false, stale: false, notice: '', cloudMissing: false } } }) },
     listRuntimeModels: vi.fn().mockResolvedValue([]),
     // 提示词预设配置默认为空（= 后台未配置），本文件的用例不涉及预设；
     // 不 stub 的话组件里的 useQuery 会在 jsdom 里发真实 XHR。

@@ -223,6 +223,10 @@ var ErrTaskNotFound = errors.New("任务不存在")
 
 // Submit 校验并落任务，返回任务 id。
 func (s *Service) Submit(ctx context.Context, userID, projectID int64, nodeID, styleName, script string, durationSec int, model string, userTags []string) (int64, error) {
+	// 提交闸先于一切校验：云端模式和模式无法确定都在入库之前拒绝（HTTP 层映射成 409 和 503，不是校验类的 400）。
+	if err := s.SubmitGate(); err != nil {
+		return 0, err
+	}
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return 0, userError("剧本内容不能为空")
@@ -334,7 +338,14 @@ func (s *Service) RunWorker(ctx context.Context) {
 	}
 }
 
+// SubmitGate 是剧本提交的提交闸（models.CheckSubmitGate），HTTP 入口在校验请求之前先调它。
+func (s *Service) SubmitGate() error { return models.CheckSubmitGate(s.settings) }
+
 func (s *Service) claimAndRun(ctx context.Context) {
+	// 只有确定是自填才领取：云端模式下排队的任务是按自填提交的，等切回自填再跑；模式无法确定时什么都不做，等下一轮。
+	if models.ReadGate(s.settings) != models.GateCustom {
+		return
+	}
 	cfg, err := s.LoadConfig()
 	if err != nil {
 		return
@@ -413,9 +424,34 @@ func (s *Service) execute(ctx context.Context, t *Task, cfg Config) {
 		return
 	}
 	global := models.GlobalWithKey(s.settings, func() (string, error) { return s.keys.Resolve(t.UserID) })
-	baseDomain, sk, err := models.ResolveUpstream(mcfg, global)
+	target, err := models.ResolveUpstream(mcfg, global)
+	if errors.Is(err, models.ErrUpstreamModeUnknown) {
+		// 领取之后才发现模式无法确认：和云端模式一样放回 pending、不计这次尝试，不判失败。
+		log.Printf("canvasscript: task=%d 无法确认上游模式，放回待执行", t.ID)
+		_, _ = s.db.ExecContext(dbCtx, `
+			UPDATE canvas_script_tasks SET status='pending', owner_instance=NULL, heartbeat_at=NULL,
+			       attempts=MAX(attempts-1, 0)
+			WHERE id=? AND status='running'`, t.ID)
+		return
+	}
 	if err != nil {
 		fail("读取上游配置失败，请稍后重试", err.Error())
+		return
+	}
+	var baseDomain, sk string
+	switch tg := target.(type) {
+	case models.CustomUpstream:
+		baseDomain, sk = tg.BaseURL, tg.APIKey
+	case models.CloudUpstream:
+		// 领取之后（竞态）才发现模式变成了云端：任务是按自填提交的，不判失败、不计这次尝试、不碰上游，放回 pending 等切回自填。
+		log.Printf("canvasscript: task=%d 云端模式，放回待执行等切回自填", t.ID)
+		_, _ = s.db.ExecContext(dbCtx, `
+			UPDATE canvas_script_tasks SET status='pending', owner_instance=NULL, heartbeat_at=NULL,
+			       attempts=MAX(attempts-1, 0)
+			WHERE id=? AND status='running'`, t.ID)
+		return
+	default:
+		fail("读取上游配置失败，请稍后重试", "未知的上游目标")
 		return
 	}
 	if strings.TrimSpace(baseDomain) == "" {

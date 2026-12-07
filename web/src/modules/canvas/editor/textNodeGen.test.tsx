@@ -25,7 +25,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/shared/api')>();
   return {
     ...actual,
-    api: { post: vi.fn(), get: vi.fn().mockRejectedValue({ response: { status: 404 } }) },
+    api: { post: vi.fn(), get: vi.fn().mockResolvedValue({ data: { data: [], upstream: { mode: 'custom', signedIn: false, stale: false, notice: '', cloudMissing: false } } }) },
     patchCanvasNode: vi.fn(),
     upsertCanvasNode: vi.fn(),
     currentProjectId: vi.fn().mockReturnValue(42),

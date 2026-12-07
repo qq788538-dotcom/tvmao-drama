@@ -12,7 +12,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
 import { Tooltip } from 'antd';
 import { useCanvasStore, useConnectedInputs } from '../store';
 import { useStoryboardMode } from '../../storyboard/StoryboardContext';
@@ -23,7 +22,6 @@ import {
 } from '../persistence/canvasMutations';
 import { NodeShell } from '../NodeShell';
 import {
-  listRuntimeModels,
   submitCanvasTask,
   pollCanvasTaskUntilDone,
   uploadAsset,
@@ -44,6 +42,7 @@ import { PromptMentionEditor, serializeMentionPrompt, stripDeadMentions } from '
 import { useMediaNodeMenu } from './useMediaNodeMenu';
 import { WaveformPlayer } from './WaveformPlayer';
 import { AudioActionsBar } from './AudioActionsBar';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate, useRuntimeModels } from '@/modules/settings/upstreamStatus';
 
 // GenAudioNode 是 GenImageNode 的音频版复制适配：同一套「模型选择 + @提及提示词 +
 // 估价 + 异步提交/轮询 + 多版本 history」流程，砍掉图片特有的比例/分辨率/尺寸联动
@@ -67,11 +66,9 @@ export function GenAudioNode({ id }: { id: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const modelsQuery = useQuery({
-    queryKey: ['runtime-models'],
-    queryFn: listRuntimeModels,
-    staleTime: 60_000,
-  });
+  const modelsQuery = useRuntimeModels(60_000);
+  // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
+  const gate = useUpstreamGate();
 
   const [openPopover, setOpenPopover] = useState<string | null>(null);
   const [bigEditOpen, setBigEditOpen] = useState(false);
@@ -567,15 +564,18 @@ export function GenAudioNode({ id }: { id: string }) {
             <div className="relative">
               <PillButton
                 active={openPopover === 'model'}
-                onClick={() => setOpenPopover((p) => (p === 'model' ? null : 'model'))}
+                onClick={() => (gate.signInRequired ? gate.openAccount() : setOpenPopover((p) => (p === 'model' ? null : 'model')))}
               >
                 <BarChart3 size={12} className="text-muted-foreground" />
-                <span className="truncate max-w-[120px]">{selectedModel?.name ?? '选择模型'}</span>
+                <span className="truncate max-w-[120px]">{gate.signInRequired ? CLOUD_SIGN_IN_LABEL : (selectedModel?.name ?? '选择模型')}</span>
               </PillButton>
               {openPopover === 'model' && (
                 <Popover onClose={() => setOpenPopover(null)} width={420}>
+                  {gate.stale && gate.notice && audioModels.length > 0 && (
+                    <div className="px-3 py-2 text-[11px] text-amber-500">{gate.notice}</div>
+                  )}
                   {audioModels.length === 0 && (
-                    <div className="px-3 py-2 text-[11px] text-muted-foreground">未配置音频模型</div>
+                    <div className="px-3 py-2 text-[11px] text-muted-foreground">{gate.notice || '未配置音频模型'}</div>
                   )}
                   {audioModels.map((m) => (
                     <PopoverItem
@@ -637,7 +637,7 @@ export function GenAudioNode({ id }: { id: string }) {
             {/* 禁用原因即显（mouseEnterDelay=0）——原生 title 要悬停 ~1s 且 disabled 上
                 行为不一，用户发现不了原因；disabled 按钮不派发鼠标事件，须包 span 接管 hover */}
             <Tooltip
-              title={isGenerating ? '生成中…' : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : null}
+              title={isGenerating ? '生成中…' : gate.submitBlocked ? gate.submitHint : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : null}
               mouseEnterDelay={0}
               placement="top"
             >
@@ -645,7 +645,7 @@ export function GenAudioNode({ id }: { id: string }) {
                 <button
                   onClick={(e) => { e.stopPropagation(); handleGenerate(); }}
                   onMouseDown={(e) => e.stopPropagation()}
-                  disabled={!selectedModelId || !hasPrompt || isGenerating}
+                  disabled={!selectedModelId || !hasPrompt || isGenerating || gate.submitBlocked}
                   className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center border-none shrink-0"
                   aria-label="生成"
                 >
