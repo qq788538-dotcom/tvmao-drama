@@ -77,14 +77,15 @@ describe('GenImageNode 模型目录变化不改写节点', () => {
     expect(settingsOf().presetParams).toEqual({ skin: 'real' });
   });
 
-  it('存了 modelId、但新目录里没有这个模型：同样不清', async () => {
+  it('存了 modelId、新目录里没有这个模型（切到云端）：模型和预设都原样保留，切回去还在', async () => {
     await mountAndSwitch(
-      { modelId: 'unbound-elsewhere', promptPreset: 'portrait_tune', presetParams: { skin: 'real' } },
-      [customFirst, mk(3, 'unbound-elsewhere', '另一个')],
+      { modelId: 'gpt-image-2', promptPreset: 'portrait_tune', presetParams: { skin: 'real' } },
+      [customFirst],
       [cloudFirst],
-      '另一个',
+      '自填图片',
       '选择模型',
     );
+    expect(settingsOf().modelId).toBe('gpt-image-2');
     expect(settingsOf().promptPreset).toBe('portrait_tune');
     expect(settingsOf().presetParams).toEqual({ skin: 'real' });
   });

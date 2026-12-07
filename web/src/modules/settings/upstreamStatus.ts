@@ -45,12 +45,17 @@ export async function fetchUpstreamSnapshot(): Promise<UpstreamSnapshot> {
 export const CLOUD_SIGN_IN_LABEL = '登录后使用';
 export const CLOUD_SUBMIT_COMING_SOON = '云端生成即将支持，暂时不能提交';
 export const CLOUD_SUBMIT_NEEDS_SIGN_IN = '请先登录云端账号';
+export const UPSTREAM_STATUS_LOADING = '正在确认上游模式…';
+export const UPSTREAM_STATUS_FAILED = '无法确认上游模式，正在自动重试';
+
+/** 状态没取到时（加载中、取失败）每隔多久重取一次。 */
+export const UPSTREAM_RETRY_MS = 3_000;
 
 export interface Gate {
   mode: 'cloud' | 'custom';
   /** 云端模式且未登录：模型选择处显示「登录后使用」，点了打开账号卡片。 */
   signInRequired: boolean;
-  /** 云端模式：本版本生成按钮不可用（登录与否都一样），原因在 submitHint。 */
+  /** 提交按钮不可用：云端模式（本版本生成暂不可用），或上游模式还没确认（加载中、取失败）。原因在 submitHint。 */
   submitBlocked: boolean;
   submitHint: string;
   /** 云端列表可能已过期。 */
@@ -59,9 +64,19 @@ export interface Gate {
   notice: string;
 }
 
-/** 状态 → 生成节点要怎么表现。纯函数；没取到状态（加载中、取失败）和自填模式一样：不拦。 */
-export function gateOf(s: UpstreamStatus | undefined): Gate {
-  if (!s || s.mode !== 'cloud') {
+/**
+ * 状态 → 生成节点要怎么表现。纯函数。
+ * 状态还没拿到（加载中，或取失败 failed）按「不可提交」处理：不知道是云端还是自填，就不能放行，更不能放行到云端。
+ * 状态一返回，自填模式立刻和以前一样可以提交。
+ */
+export function gateOf(s: UpstreamStatus | undefined, failed = false): Gate {
+  if (!s) {
+    return {
+      mode: 'custom', signInRequired: false, submitBlocked: true,
+      submitHint: failed ? UPSTREAM_STATUS_FAILED : UPSTREAM_STATUS_LOADING, stale: false, notice: '',
+    };
+  }
+  if (s.mode !== 'cloud') {
     return { mode: 'custom', signInRequired: false, submitBlocked: false, submitHint: '', stale: false, notice: '' };
   }
   return {
@@ -74,11 +89,16 @@ export function gateOf(s: UpstreamStatus | undefined): Gate {
   };
 }
 
-function sameStatus(a: UpstreamStatus, b: UpstreamStatus): boolean {
-  return a.mode === b.mode && a.signedIn === b.signedIn && a.stale === b.stale;
+/** 两次快照有没有变化：模式、登录、过期标记、说明文字、模型列表（含顺序）任一不同都算变了。 */
+export function snapshotChanged(a: UpstreamSnapshot, b: UpstreamSnapshot): boolean {
+  const x = a.upstream;
+  const y = b.upstream;
+  if (x.mode !== y.mode || x.signedIn !== y.signedIn || x.stale !== y.stale || x.notice !== y.notice || x.cloudMissing !== y.cloudMissing) return true;
+  if (a.models.length !== b.models.length) return true;
+  return a.models.some((m, i) => m.modelId !== b.models[i].modelId || m.name !== b.models[i].name);
 }
 
-/** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录 1 分钟一次。 */
+/** 当前上游状态和模型列表。云端模式下未登录时 3 秒查一次（用户在浏览器里登录完要尽快反映），已登录 1 分钟一次；状态还没拿到（首次加载慢、取失败）时也 3 秒重试，不会卡死。 */
 export function useUpstreamSnapshot() {
   const qc = useQueryClient();
   return useQuery({
@@ -86,8 +106,8 @@ export function useUpstreamSnapshot() {
     queryFn: async () => {
       const prev = qc.getQueryData<UpstreamSnapshot>(UPSTREAM_STATUS_KEY);
       const next = await fetchUpstreamSnapshot();
-      // 登录、退出、切换模式、列表变过期：节点模型下拉用的 runtime-models 跟着刷新。
-      if (prev && !sameStatus(prev.upstream, next.upstream)) void qc.invalidateQueries({ queryKey: ['runtime-models'] });
+      // 登录、退出、切换模式、列表变过期、目录从空变为有：节点模型下拉用的 runtime-models 跟着刷新。
+      if (prev && snapshotChanged(prev, next)) void qc.invalidateQueries({ queryKey: ['runtime-models'] });
       return next;
     },
     staleTime: 10_000,
@@ -95,14 +115,15 @@ export function useUpstreamSnapshot() {
     refetchOnWindowFocus: true,
     refetchInterval: (q) => {
       const u = q.state.data?.upstream;
-      if (u?.mode !== 'cloud') return false;
-      return u.signedIn ? 60_000 : 3_000;
+      if (!u) return UPSTREAM_RETRY_MS;
+      if (u.mode !== 'cloud') return false;
+      return u.signedIn ? 60_000 : UPSTREAM_RETRY_MS;
     },
   });
 }
 
 /** 生成节点用：当前模式下模型选择和提交按钮该怎么表现，以及「去登录」入口。 */
 export function useUpstreamGate(): Gate & { openAccount: () => void } {
-  const { data } = useUpstreamSnapshot();
-  return { ...gateOf(data?.upstream), openAccount: () => openSettings('general') };
+  const { data, isError } = useUpstreamSnapshot();
+  return { ...gateOf(data?.upstream, isError), openAccount: () => openSettings('general') };
 }

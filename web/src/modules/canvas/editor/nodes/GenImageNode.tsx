@@ -177,6 +177,8 @@ export function GenImageNode({ id }: { id: string }) {
     (node.settings?.modelId as string | undefined) ?? imageModels[0]?.modelId ?? '';
   const selectedModel = imageModels.find((m) => m.modelId === selectedModelId);
   const uiSchema: ModelUISchema = selectedModel?.uiSchema ?? {};
+  const hasExplicitModel = Boolean(node.settings?.modelId);
+  const selectedModelKnown = Boolean(selectedModel);
 
   // ── 提示词预设 ────────────────────────────────────────────────────────────
   // 整套功能绑模型：当前选中模型命中配置的 models 列表才显示菜单入口。
@@ -411,12 +413,16 @@ export function GenImageNode({ id }: { id: string }) {
     // 多角度保留 key 不归绘图预设的模型绑定管（它有自己的启用列表），这条
     // 「模型不命中就清预设」的清理对它不适用——不特判会把角度参数悄悄抹掉。
     if (promptPresetKey === MULTI_ANGLE_PRESET_KEY) return;
+    // 只有用户在这个节点上显式选了一个目录里存在的模型、而它没绑定预设，才算「切模型」。
+    // 沿用默认模型（没存 modelId）的节点，或存的模型不在当前目录里：模型列表变了（切换上游模式、云端目录刷新）
+    // 不是用户换了模型，不能因此改写节点已保存的预设，切回去也得还在。
+    if (!hasExplicitModel || !selectedModelKnown) return;
     if (presetsConfig.models.includes(selectedModelId)) return;
     // presetParams 跟着 chip 一起清：参数是预设的从属，预设没了参数没有意义。
     updateNodeSettings(id, { promptPreset: undefined, presetParams: undefined });
     // 预设选择是低频动作，直接整节点落库，不走 1.5s 防抖（防抖是给连续打字的）。
     persistNodeById(id);
-  }, [presetsConfig, promptPresetKey, selectedModelId, id, updateNodeSettings]);
+  }, [presetsConfig, promptPresetKey, selectedModelId, hasExplicitModel, selectedModelKnown, id, updateNodeSettings]);
 
   // 预设的图片数约束：对照上游连线图片数，不满足就禁用生成按钮并给出灰字原因。
   // maxImages 可以是 0（纯文生图预设不许连图），所以判定必须用 typeof 而不是真值。

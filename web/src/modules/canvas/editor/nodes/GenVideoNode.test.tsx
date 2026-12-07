@@ -11,6 +11,8 @@ vi.mock('@/shared/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/shared/api')>();
   return {
     ...actual,
+    // 上游模式状态：自填模式。状态没返回之前提交按钮不可用，所以这里必须给出状态。
+    api: { ...actual.api, get: vi.fn().mockResolvedValue({ data: { data: [], upstream: { mode: 'custom', signedIn: false, stale: false, notice: '', cloudMissing: false } } }) },
     listRuntimeModels: vi.fn().mockResolvedValue([]),
     submitCanvasTask: vi.fn(),
     pollCanvasTaskUntilDone: vi.fn(),
