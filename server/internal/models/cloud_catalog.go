@@ -35,6 +35,21 @@ const (
 // ErrCloudNotSignedIn：云端模式下还没登录。
 var ErrCloudNotSignedIn = errors.New("请先登录云端账号")
 
+var (
+	// ErrEstimateModelRequired：云端估价没有指定模型。
+	ErrEstimateModelRequired = errors.New("估价需要指定模型")
+	// ErrEstimateBatchTooLarge：一次批量估价的条数超过上限。
+	ErrEstimateBatchTooLarge = errors.New("批量估价一次最多 50 项")
+)
+
+const maxEstimateBatch = 50
+
+// EstimateItem 是批量估价的一项。
+type EstimateItem struct {
+	ModelID string
+	Inputs  map[string]any
+}
+
 // LocalModels 是模型目录对本地模型表的最小依赖，*SQLiteRepository 满足它。
 type LocalModels interface {
 	List(onlyVisible bool) ([]ModelConfig, error)
@@ -198,6 +213,9 @@ func (c *ModelCatalog) Estimate(ctx context.Context, modelID string, inputs map[
 	if !st.CloudSignedIn || c.cloud == nil {
 		return 0, ErrCloudNotSignedIn
 	}
+	if modelID == "" {
+		return 0, ErrEstimateModelRequired
+	}
 	ectx, cancel := context.WithTimeout(ctx, estimateTimeout)
 	defer cancel()
 	est, err := c.cloud.Estimate(ectx, cloud.EstimateRequest{ModelID: modelID, Inputs: inputs})
@@ -205,6 +223,28 @@ func (c *ModelCatalog) Estimate(ctx context.Context, modelID string, inputs map[
 		return 0, err
 	}
 	return est.Credits, nil
+}
+
+// EstimateBatch 逐项估价，返回与 items 同序的积分数。custom 模式恒为 0 且不限条数；cloud 模式一次最多 50 项，逐项转给云端，
+// 任何一项失败整批失败。
+func (c *ModelCatalog) EstimateBatch(ctx context.Context, items []EstimateItem) ([]int64, error) {
+	out := make([]int64, len(items))
+	st, err := c.mode.UpstreamMode()
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode != ModeCloud {
+		return out, nil
+	}
+	if len(items) > maxEstimateBatch {
+		return nil, ErrEstimateBatchTooLarge
+	}
+	for i, it := range items {
+		if out[i], err = c.Estimate(ctx, it.ModelID, it.Inputs); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func cloneModels(in []ModelConfig) []ModelConfig {

@@ -434,3 +434,28 @@ func TestCatalogCloudModelIDsAreStableAndUnique(t *testing.T) {
 		seen[a.Models[i].ID] = true
 	}
 }
+
+func TestCatalogEstimateBatch(t *testing.T) {
+	e := newCatalogEnv(ModeCloud)
+	got, err := e.cat.EstimateBatch(context.Background(), []EstimateItem{{ModelID: "fake-image"}, {ModelID: "fake-image", Inputs: map[string]any{"ratio": "1:1"}}})
+	if err != nil || len(got) != 2 || got[0] != 10 || got[1] != 10 || len(e.api.estCalls) != 2 {
+		t.Fatalf("%v %v calls=%d", got, err, len(e.api.estCalls))
+	}
+	var many []EstimateItem
+	for i := 0; i < 51; i++ {
+		many = append(many, EstimateItem{ModelID: "fake-image"})
+	}
+	before := len(e.api.estCalls)
+	if _, err := e.cat.EstimateBatch(context.Background(), many); !errors.Is(err, ErrEstimateBatchTooLarge) || len(e.api.estCalls) != before {
+		t.Fatalf("超过上限应拒绝且不访问云端: %v", err)
+	}
+	if _, err := e.cat.Estimate(context.Background(), "", nil); !errors.Is(err, ErrEstimateModelRequired) {
+		t.Fatalf("缺模型: %v", err)
+	}
+	// custom：恒为 0，不限条数，不访问云端。
+	c := newCatalogEnv(ModeCustom)
+	got, err = c.cat.EstimateBatch(context.Background(), many)
+	if err != nil || len(got) != 51 || got[0] != 0 || len(c.api.estCalls) != 0 {
+		t.Fatalf("custom: %v %v", err, len(got))
+	}
+}

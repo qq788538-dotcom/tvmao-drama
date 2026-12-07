@@ -27,6 +27,7 @@ func registerGeneralSettings(r chi.Router, d SettingsCenterDeps) {
 	h := &generalSettingsHandler{d: d}
 	r.Get("/general", h.get)
 	r.Put("/upstream", h.putUpstream)
+	r.Put("/upstream-mode", h.putUpstreamMode)
 	r.Post("/upstream/base-domain/restore-default", h.restoreBaseDomain)
 }
 
@@ -63,6 +64,21 @@ type generalSettingsView struct {
 	APIKeyMasked       string `json:"apiKeyMasked"`
 	// SignupURL 是设置页"还没有账号"引导链接；前端不写死公网地址（noPublicHost 守护）。
 	SignupURL string `json:"signupUrl"`
+	// UpstreamMode 是当前生效的上游模式（cloud / custom）；UpstreamModeExplicit 表示它来自用户的显式选择而不是推断。
+	UpstreamMode         string `json:"upstreamMode"`
+	UpstreamModeExplicit bool   `json:"upstreamModeExplicit"`
+	// CloudConfigured：sidecar 配置了云端地址，只有这时才能切到 cloud。
+	CloudConfigured bool `json:"cloudConfigured"`
+	// CloudMissing：库里存着 cloud，但现在没有配置云端，已按 custom 处理。
+	CloudMissing bool `json:"cloudMissing"`
+}
+
+// modeState 读当前上游模式。设置仓库没带模式来源（单测、没接云端的装配）时一律是 custom、没配云端。
+func (h *generalSettingsHandler) modeState() (models.ModeState, error) {
+	if src, ok := h.d.Settings.(models.ModeSource); ok {
+		return src.UpstreamMode()
+	}
+	return models.ModeState{ModeDecision: models.ModeDecision{Mode: models.ModeCustom}}, nil
 }
 
 // upstreamSignupURL：全局上游默认留空，引导用户去 qqdao 申请账号。
@@ -81,6 +97,10 @@ func (h *generalSettingsHandler) view(r *nethttp.Request) (generalSettingsView, 
 	if err != nil {
 		return generalSettingsView{}, err
 	}
+	ms, err := h.modeState()
+	if err != nil {
+		return generalSettingsView{}, err
+	}
 	modified := false
 	for _, k := range mods {
 		if k == settingBaseDomain {
@@ -91,7 +111,9 @@ func (h *generalSettingsHandler) view(r *nethttp.Request) (generalSettingsView, 
 		Version: h.d.Version, DataDir: h.d.DataDir,
 		BaseDomain: bd, BaseDomainModified: modified,
 		APIKeySet: key != "", APIKeyMasked: maskAPIKey(key),
-		SignupURL: upstreamSignupURL,
+		SignupURL:    upstreamSignupURL,
+		UpstreamMode: string(ms.Mode), UpstreamModeExplicit: ms.Explicit,
+		CloudConfigured: ms.CloudConfigured, CloudMissing: ms.CloudMissing,
 	}, nil
 }
 
@@ -152,12 +174,58 @@ func (h *generalSettingsHandler) putUpstream(w nethttp.ResponseWriter, r *nethtt
 			}
 		}
 	}
+	// 升级用户没有显式选过模式、模式是推断出来的 custom：清掉 Key 会让「没有 Key 且配了云端」把他悄悄推断成 cloud，
+	// 所以清之前先把 custom 记成显式选择。
+	if body.ClearAPIKey {
+		if ms, err := h.modeState(); err != nil {
+			scWriteError(w, err)
+			return
+		} else if !ms.Explicit && ms.Mode == models.ModeCustom {
+			if err := h.d.Settings.Set(models.SettingUpstreamMode, string(models.ModeCustom)); err != nil {
+				scWriteError(w, err)
+				return
+			}
+		}
+	}
 	// API Key 没有内置默认值、不参与内置默认值合并，直接写 settings。
 	if body.APIKey != nil || body.ClearAPIKey {
 		if err := h.d.Settings.Set(settingUpstreamAPIKey, newKey); err != nil {
 			scWriteError(w, err)
 			return
 		}
+	}
+	h.writeView(w, r)
+}
+
+// putUpstreamMode PUT /upstream-mode {mode} 显式选择上游模式并存下来，之后不再推断。
+// 只切模式，不动已填的地址和 API Key。没有配置云端时不能切到 cloud。
+func (h *generalSettingsHandler) putUpstreamMode(w nethttp.ResponseWriter, r *nethttp.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := scDecodeStrict(w, r, &body); err != nil {
+		scWriteError(w, err)
+		return
+	}
+	mode, ok := models.ParseUpstreamMode(body.Mode)
+	if !ok {
+		scWriteError(w, scValidation("mode", "上游模式只能是 cloud 或 custom"))
+		return
+	}
+	if mode == models.ModeCloud {
+		ms, err := h.modeState()
+		if err != nil {
+			scWriteError(w, err)
+			return
+		}
+		if !ms.CloudConfigured {
+			scWriteError(w, scValidation("mode", "没有配置云端，不能切换到云端模式"))
+			return
+		}
+	}
+	if err := h.d.Settings.Set(models.SettingUpstreamMode, string(mode)); err != nil {
+		scWriteError(w, err)
+		return
 	}
 	h.writeView(w, r)
 }
