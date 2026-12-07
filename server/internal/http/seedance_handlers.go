@@ -72,6 +72,10 @@ type seedanceVerifyPayload struct {
 // Verify: POST /seedance/verify —— body {url, kind}。
 // 同步调用 seedance-asset 注册：已通过的直接回原状态；否则返回时已出结果（active 或上游原文错误）。
 func (h *SeedanceHandler) Verify(w http.ResponseWriter, r *http.Request) {
+	// 提交闸先于解析请求体、查素材：云端模式 409，模式无法确定 503。
+	if err := h.svc.SubmitGate(); err != nil && writeSubmitGate(w, err) {
+		return
+	}
 	userID := userIDFromContext(r.Context())
 	var input seedanceVerifyPayload
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -98,6 +102,9 @@ func (h *SeedanceHandler) Verify(w http.ResponseWriter, r *http.Request) {
 
 	rec, err := h.svc.Submit(r.Context(), userID, key, assetType)
 	if err != nil {
+		if writeSubmitGate(w, err) {
+			return
+		}
 		if errors.Is(err, library.ErrSeedanceDisabled) {
 			writeError(w, http.StatusServiceUnavailable, err.Error())
 			return

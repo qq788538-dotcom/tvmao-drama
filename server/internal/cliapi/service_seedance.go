@@ -76,6 +76,10 @@ func (s *Service) VerifyNodeMedia(ctx context.Context, userID, projectID int64, 
 	if s.seedance == nil || s.mediaKeys == nil {
 		return ComplianceState{}, New(CodeInternal, "合规校验能力未配置")
 	}
+	// 提交闸先于查项目、查节点：云端模式是不可重试的 INVALID_ARGUMENT，模式无法确定是可重试的 UPSTREAM_UNAVAILABLE。
+	if err := checkGate(s.seedance); err != nil {
+		return ComplianceState{}, err
+	}
 	kind, key, err := s.nodeMedia(userID, projectID, nodeID)
 	if err != nil {
 		return ComplianceState{}, err
@@ -86,6 +90,9 @@ func (s *Service) VerifyNodeMedia(ctx context.Context, userID, projectID int64, 
 	}
 	rec, err := s.seedance.Submit(ctx, userID, key, assetType)
 	if err != nil {
+		if ge, ok := GateError(err); ok {
+			return ComplianceState{}, ge
+		}
 		if errors.Is(err, library.ErrSeedanceDisabled) {
 			// 原样透出：文案已说明是内置模型 seedance-asset 未启用或上游未配置
 			return ComplianceState{}, New(CodeUpstreamUnavailable, err.Error()).WithCause(err)

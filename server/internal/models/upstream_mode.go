@@ -80,6 +80,9 @@ type ModeState struct {
 	CloudUserID   string
 	// CloudOrigin 是签发这个会话的云端地址（规范化后），模型目录和指纹按它分键。
 	CloudOrigin string
+	// CloudEpoch 是登录身份的世代号：登录成功、退出、令牌被拒、过期、云端地址变化都会让它加一。
+	// 模型目录的缓存键包含它，世代一变旧缓存自然失效，不靠各条路径各自记得清缓存。会话不提供世代号时恒为 0。
+	CloudEpoch uint64
 }
 
 // ModeSource 报告当前上游模式。传给 ResolveUpstream 的全局配置如果同时实现了它，ResolveUpstream 就按模式分派；
@@ -93,6 +96,12 @@ type CloudSession interface {
 	Configured() bool
 	// Identity 返回已登录会话的云端用户 ID 和云端地址；未登录时 ok 为 false。不含令牌。
 	Identity() (userID, origin string, ok bool)
+}
+
+// EpochSession 是 CloudSession 的可选能力（account.Service 满足）：同一次加锁里给出身份和身份世代号，
+// 二者是一致的快照。会话没有它时世代号恒为 0。
+type EpochSession interface {
+	IdentityEpoch() (userID, origin string, epoch uint64, ok bool)
 }
 
 // NewModeSource 用 settings（读 upstream_mode 和 upstream_api_key）、模型独立上游探测（own，可为 nil）
@@ -122,8 +131,16 @@ func (s modeSource) UpstreamMode() (ModeState, error) {
 	}
 	st := ModeState{ModeDecision: DecideMode(facts), CloudConfigured: facts.CloudConfigured}
 	if st.Mode == ModeCloud {
-		if uid, origin, ok := s.cloud.Identity(); ok {
-			st.CloudSignedIn, st.CloudUserID, st.CloudOrigin = true, uid, origin
+		var uid, origin string
+		var epoch uint64
+		var ok bool
+		if es, has := s.cloud.(EpochSession); has {
+			uid, origin, epoch, ok = es.IdentityEpoch()
+		} else {
+			uid, origin, ok = s.cloud.Identity()
+		}
+		if ok {
+			st.CloudSignedIn, st.CloudUserID, st.CloudOrigin, st.CloudEpoch = true, uid, origin, epoch
 		}
 	}
 	return st, nil

@@ -300,7 +300,7 @@ type SubmitResult struct {
 }
 
 func (s *Service) Submit(ctx context.Context, input SubmitInput) (*SubmitResult, error) {
-	if err := s.rejectInCloudMode(); err != nil {
+	if err := s.SubmitGate(); err != nil {
 		return nil, err
 	}
 	if input.ModelID == "" {

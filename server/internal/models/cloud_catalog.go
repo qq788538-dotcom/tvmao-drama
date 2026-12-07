@@ -143,7 +143,7 @@ func (c *ModelCatalog) snapshotFor(ctx context.Context, st ModeState) (CatalogSn
 		base.Notice = noticeSignIn
 		return base, nil
 	}
-	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin}
+	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin, Epoch: st.CloudEpoch}
 	key := id.key()
 
 	c.mu.Lock()
@@ -258,6 +258,9 @@ func cloneSnapshot(s CatalogSnapshot) CatalogSnapshot {
 	return s
 }
 
+// SubmitGate 是目录这一侧的提交闸（CheckSubmitGate 的转发），让只拿到模型目录的入口（CLI 运行）也能在查模型之前先过闸。
+func (c *ModelCatalog) SubmitGate() error { return CheckSubmitGate(c.mode) }
+
 // List 满足 runtimeModelLister 和 CLI 的模型接口：当前模式下的模型列表。云端模式下的状态说明看 Snapshot。
 func (c *ModelCatalog) List(onlyVisible bool) ([]ModelConfig, error) {
 	snap, err := c.Snapshot(context.Background())
@@ -305,7 +308,7 @@ func (c *ModelCatalog) Estimate(ctx context.Context, modelID string, inputs map[
 	if modelID == "" {
 		return 0, ErrEstimateModelRequired
 	}
-	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin}
+	id := CloudIdentity{UserID: st.CloudUserID, Origin: st.CloudOrigin, Epoch: st.CloudEpoch}
 	ectx, cancel := context.WithTimeout(WithCloudIdentity(ctx, id), estimateTimeout)
 	defer cancel()
 	est, err := c.cloud.Estimate(ectx, cloud.EstimateRequest{ModelID: modelID, Inputs: inputs})

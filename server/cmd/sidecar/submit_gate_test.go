@@ -76,7 +76,7 @@ type gateEntry struct {
 
 // 任何会建任务（或在云端模式下会连上游）的 HTTP 入口。bodies 故意不合法：闸要在校验、查模型之前判。
 var gateHTTPEntries = []gateEntry{
-	{name: "画布提交", path: "/api/v1/canvas-tasks", body: `{}`},
+	{name: "画布提交", path: "/api/v1/canvas-tasks", body: `{"projectId":1,"nodeId":"n1","modelId":"fake-image","inputs":{}}`},
 	{name: "去字幕", path: "/api/v1/canvas-tasks/desub", body: `{}`},
 	{name: "转高清", path: "/api/v1/canvas-tasks/upscale", body: `{}`},
 	{name: "转白模", path: "/api/v1/canvas-tasks/whitemodel", body: `{}`},

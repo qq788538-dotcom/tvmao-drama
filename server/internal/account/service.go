@@ -54,8 +54,9 @@ type Service struct {
 	// 它不保护状态，也不挡别的接口。
 	callbackMu sync.Mutex
 
-	mu     sync.Mutex // 保护下面三个字段
+	mu     sync.Mutex // 保护下面几个字段
 	state  State
+	epoch  uint64 // 登录身份的世代号，见 setStateLocked
 	stored string // 已落盘的编码，没变就不写库
 	notice string // 最近一次回到未登录的原因（给设置页显示），不落盘，不含令牌
 
@@ -227,6 +228,37 @@ func (s *Service) foreignLocked(st State) bool {
 	return s.origin == "" || si.Origin == "" || NormalizeOrigin(si.Origin) != s.origin
 }
 
+// identityOf 是「谁在登录」的标识：已登录是用户、签发地址和令牌，其余状态一律是空。令牌也算：重新登录换了令牌就是新身份。
+func identityOf(st State) string {
+	si, ok := st.(SignedIn)
+	if !ok {
+		return ""
+	}
+	return si.UserID + "\x00" + si.Origin + "\x00" + si.AccessToken
+}
+
+// setStateLocked 是写 s.state 的唯一入口：登录身份发生任何变化（登录成功、退出、令牌被拒、过期、云端地址变化）都让世代号加一。
+// 依赖登录身份的缓存（模型目录）把世代号放进键里，世代一变自然失效，不用每条路径各自记得去清。
+func (s *Service) setStateLocked(old, next State) {
+	s.state = next
+	if identityOf(old) != identityOf(next) {
+		s.epoch++
+	}
+}
+
+// IdentityEpoch 在同一次加锁里给出当前登录身份和身份世代号，二者是一致的快照。未登录（含会话属于别的云端）时 ok 为 false，
+// 世代号仍然有效：未登录期间发生的变化也会让它变。
+func (s *Service) IdentityEpoch() (userID, origin string, epoch uint64, ok bool) {
+	s.current()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	si, signedIn := s.state.(SignedIn)
+	if !signedIn || s.foreignLocked(si) {
+		return "", "", s.epoch, false
+	}
+	return si.UserID, si.Origin, s.epoch, true
+}
+
 // apply 应用一个事件：先算转移，再落盘，落盘成功才更新内存。落盘失败时状态不变并返回错误。
 // 转移被拒绝时（err 来自 Transition）仍会落实 Transition 返回的状态（例如过期的 Pending 作废）。
 // 例外是转到未登录：落盘（删库）失败时内存里照样转为未登录，令牌不再交出；库里的残留下次启动时
@@ -234,7 +266,8 @@ func (s *Service) foreignLocked(st State) bool {
 func (s *Service) apply(ev Event) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev := s.state
+	old := s.state
+	prev := old
 	if s.foreignLocked(prev) {
 		prev = SignedOut{}
 		s.notice = "云端地址已变更或登录记录已过时，请重新登录"
@@ -252,14 +285,14 @@ func (s *Service) apply(ev Event) (State, error) {
 		}
 		if err != nil {
 			if next.Kind() != KindSignedOut {
-				s.state = prev
+				s.setStateLocked(old, prev)
 				return prev, fmt.Errorf("保存会话失败: %w", err)
 			}
 			if !s.dropFailLogged {
 				s.dropFailLogged = true
 				log.Printf("会话已在内存中作废，但从库里删除失败。库里的记录会留到下一次成功删除；若重启时它未到期且云端地址相同，会被恢复成已登录: %v", err)
 			}
-			s.state = next
+			s.setStateLocked(old, next)
 			s.noteLocked(prev, next, ev)
 			if rejected == nil {
 				rejected = fmt.Errorf("保存会话失败: %w", err)
@@ -269,7 +302,7 @@ func (s *Service) apply(ev Event) (State, error) {
 		s.stored = enc
 		s.dropFailLogged = false
 	}
-	s.state = next
+	s.setStateLocked(old, next)
 	s.noteLocked(prev, next, ev)
 	return next, rejected
 }

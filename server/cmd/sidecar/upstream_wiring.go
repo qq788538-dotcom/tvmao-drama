@@ -114,8 +114,8 @@ func (g cloudGateway) bind(ctx context.Context) (tok string, same func() bool, e
 		if !bound {
 			return true
 		}
-		uid, origin, ok := g.acct.Identity()
-		return ok && uid == want.UserID && origin == want.Origin
+		uid, origin, epoch, ok := g.acct.IdentityEpoch()
+		return ok && uid == want.UserID && origin == want.Origin && epoch == want.Epoch
 	}
 	if !same() {
 		return "", same, models.ErrCloudIdentityChanged

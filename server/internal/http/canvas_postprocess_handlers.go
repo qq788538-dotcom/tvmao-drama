@@ -239,9 +239,8 @@ type canvasSourceNode struct {
 // 其余走本地对象存储签名地址。计费秒数服务端权威：优先读 assets.duration_ms，NULL 则懒下载探测
 // 并回填，仍拿不到直接拒绝(不估算，防篡改薅按秒计费——见 mediaprobe 包注释)。桌面端不计费，服务端时长仍是上游请求里 `duration` 的唯一来源。
 func (h *CanvasPostprocessHandler) Desub(w http.ResponseWriter, r *http.Request) {
-	// 云端模式在本版本里不接受任何生成任务：先于读库、探测时长就拒绝。
-	if cloudModeActive(h.settings) {
-		writeCloudModeUnsupported(w)
+	// 提交闸先于读库、探测时长：云端模式 409，模式无法确定 503。
+	if rejectBySubmitGate(w, h.settings) {
 		return
 	}
 	userID := userIDFromContext(r.Context())
@@ -306,8 +305,7 @@ func (h *CanvasPostprocessHandler) Desub(w http.ResponseWriter, r *http.Request)
 		Inputs:    inputs,
 	})
 	if err != nil {
-		if errors.Is(err, models.ErrCloudModeUnsupported) {
-			writeCloudModeUnsupported(w)
+		if writeSubmitGate(w, err) {
 			return
 		}
 		// 存储已满是用户可自解的前置条件，409 而不是把它裹进 500。
@@ -367,8 +365,7 @@ func (h *CanvasPostprocessHandler) submitTiered(
 	modelAllowed func(cfg canvasgen.CanvasPostprocessConfig, modelID string) bool,
 	unknownModelMsg string,
 ) {
-	if cloudModeActive(h.settings) {
-		writeCloudModeUnsupported(w)
+	if rejectBySubmitGate(w, h.settings) {
 		return
 	}
 	userID := userIDFromContext(r.Context())
@@ -421,8 +418,7 @@ func (h *CanvasPostprocessHandler) submitTiered(
 		Inputs:    inputs,
 	})
 	if err != nil {
-		if errors.Is(err, models.ErrCloudModeUnsupported) {
-			writeCloudModeUnsupported(w)
+		if writeSubmitGate(w, err) {
 			return
 		}
 		// 同 Desub：存储已满 409，用户清理后可重试。
@@ -458,9 +454,8 @@ type canvasPostprocessEstimateRequest struct {
 // 与提交路径共用 resolveDurationMs：预估看到的秒数与提交时实际计费的秒数是同一个来源，
 // 而不是两段各自实现的逻辑。拿不到权威时长一律 400，不估算兜底(无依据的预估等于骗人)。
 func (h *CanvasPostprocessHandler) Estimate(w http.ResponseWriter, r *http.Request) {
-	// 云端模式的价格以云端为准：这里读的是本地计费配置，不能在云端模式下给出本地数字。
-	if cloudModeActive(h.settings) {
-		writeCloudModeUnsupported(w)
+	// 云端模式的价格以云端为准，这里读的是本地计费配置，不能在云端模式下给出本地数字；模式无法确定也不给。
+	if rejectBySubmitGate(w, h.settings) {
 		return
 	}
 	userID := userIDFromContext(r.Context())

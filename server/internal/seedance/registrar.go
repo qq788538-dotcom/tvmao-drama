@@ -58,6 +58,10 @@ func NewRegistrar(m ModelLookup, settings models.UpstreamSettings, httpClient *h
 
 // resolve 取模型与上游；任何一项缺失都返回 ErrModelUnavailable，云端模式返回 models.ErrCloudModeUnsupported。
 func (r *Registrar) resolve() (*models.ModelConfig, string, string, error) {
+	// 提交闸先于查模型：停用 seedance-asset 之后切到云端，给的是云端模式说明，不是「未配置」。
+	if err := r.SubmitGate(); err != nil {
+		return nil, "", "", err
+	}
 	m, err := r.models.GetByModelID(ModelID)
 	if err != nil || m == nil || !m.Enabled {
 		return nil, "", "", ErrModelUnavailable
@@ -79,11 +83,8 @@ func (r *Registrar) resolve() (*models.ModelConfig, string, string, error) {
 	}
 }
 
-// CloudMode 报告合规校验当前不可用是因为处于云端模式（而不是没配置）。
-func (r *Registrar) CloudMode() bool {
-	_, _, _, err := r.resolve()
-	return errors.Is(err, models.ErrCloudModeUnsupported)
-}
+// SubmitGate 是合规校验的提交闸（models.CheckSubmitGate）：云端模式和模式无法确定都拒绝，各自带自己的说明。
+func (r *Registrar) SubmitGate() error { return models.CheckSubmitGate(r.settings) }
 
 func (r *Registrar) Configured() bool {
 	_, _, _, err := r.resolve()

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -32,11 +33,12 @@ func (m *ModelConfig) HasOwnUpstream() bool {
 func ResolveUpstream(m *ModelConfig, global UpstreamSettings) (UpstreamTarget, error) {
 	if src, ok := global.(ModeSource); ok {
 		st, err := src.UpstreamMode()
-		if err != nil {
-			return nil, err
-		}
-		if st.Mode == ModeCloud {
+		switch GateOf(st, err) {
+		case GateCloud:
 			return CloudUpstream{UserID: st.CloudUserID}, nil
+		case GateUnknown:
+			// 模式读不出来：不能退回自填（那会把云端用户的请求发到自填网关），错误里带原因，用户看到的是 ErrUpstreamModeUnknown。
+			return nil, fmt.Errorf("%w: %v", ErrUpstreamModeUnknown, err)
 		}
 	}
 	if m.HasOwnUpstream() {

@@ -4,6 +4,7 @@ import (
 	nethttp "net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -146,6 +147,10 @@ func (h *generalSettingsHandler) putUpstream(w nethttp.ResponseWriter, r *nethtt
 		scWriteError(w, scValidation("apiKey", "不能同时设置和清除 API Key"))
 		return
 	}
+	// 清掉 Key 会减少「已填上游」：模式无法确定时拒绝（503），否则初始化还没成功的升级用户清 Key 之后会被推断成云端。
+	if body.ClearAPIKey && rejectIfModeUnknown(w, h.d.Settings) {
+		return
+	}
 	// 先全部校验，再写入：避免地址写进去了、Key 却因格式错误被拒的半成功。
 	var newBase, newKey string
 	var err error
@@ -199,14 +204,22 @@ func (h *generalSettingsHandler) putUpstreamMode(w nethttp.ResponseWriter, r *ne
 		scWriteError(w, scValidation("mode", "上游模式只能是 cloud 或 custom"))
 		return
 	}
+	ms, merr := h.modeState()
 	if mode == models.ModeCloud {
-		ms, err := h.modeState()
-		if err != nil {
-			scWriteError(w, err)
+		if merr != nil {
+			writeSubmitGate(w, models.ErrUpstreamModeUnknown)
 			return
 		}
 		if !ms.CloudConfigured {
 			scWriteError(w, scValidation("mode", "没有配置云端，不能切换到云端模式"))
+			return
+		}
+	}
+	// 由云端（或读不出来）切到自填时记下这个时刻：自填任务在云端模式下排队是暂停，排队超时从这里算起。
+	// 本来就是自填再点一次不改它，免得反复点把超时一直往后推。先写它再写模式：写失败时什么都没变。
+	if mode == models.ModeCustom && (merr != nil || ms.Mode != models.ModeCustom) {
+		if err := h.d.Settings.Set(models.SettingUpstreamCustomSince, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			scWriteError(w, err)
 			return
 		}
 	}

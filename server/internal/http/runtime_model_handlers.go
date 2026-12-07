@@ -144,21 +144,37 @@ func estimateItemOf(it map[string]any) models.EstimateItem {
 	return models.EstimateItem{ModelID: id, Inputs: inputs}
 }
 
-// writeCloudModeUnsupported 是云端模式下所有会建任务的入口的统一拒绝：409（当前模式与这个操作冲突，用户切回自填即可），
-// 响应里带那句能照着做的中文说明，前端和 CLI 直接显示。不是 5xx：不是服务故障。
-func writeCloudModeUnsupported(w nethttp.ResponseWriter) {
-	writeError(w, nethttp.StatusConflict, models.ErrCloudModeUnsupported.Error())
-}
-
-// cloudModeActive 报告设置仓库当前是不是云端模式。没带模式来源（单测、没接云端的装配）一律是自填；读模式出错按自填处理，
-// 之后各入口自己读配置时会报同一个错。
-func cloudModeActive(settings any) bool {
-	src, ok := settings.(models.ModeSource)
-	if !ok {
+// writeSubmitGate 是提交闸拒绝时所有网页入口的统一响应，err 不是闸的错误则什么都不写并返回 false：
+//   - 云端模式：409（当前模式与这个操作冲突，用户切回自填即可），正文是那句能照着做的中文说明。不是 5xx：不是服务故障。
+//   - 模式无法确定：503 加 Retry-After，正文是「暂时无法确认上游模式，请稍后再试」。可重试，不能说成云端模式。
+//
+// 响应只写固定文案，不带底层错误。
+func writeSubmitGate(w nethttp.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, models.ErrCloudModeUnsupported):
+		writeError(w, nethttp.StatusConflict, models.ErrCloudModeUnsupported.Error())
+	case errors.Is(err, models.ErrUpstreamModeUnknown):
+		w.Header().Set("Retry-After", "2")
+		writeError(w, nethttp.StatusServiceUnavailable, models.ErrUpstreamModeUnknown.Error())
+	default:
 		return false
 	}
-	st, err := src.UpstreamMode()
-	return err == nil && st.Mode == models.ModeCloud
+	return true
+}
+
+// rejectIfModeUnknown 是会减少「已填上游」的设置写入口（清全局 Key、把模型独立上游改回使用全局）的第一道检查：
+// 模式无法确定时拒绝写入并返回 503。云端模式下照常允许，模式已是显式值，清 Key 不会让它变。
+func rejectIfModeUnknown(w nethttp.ResponseWriter, settings any) bool {
+	if models.ReadGate(settings) != models.GateUnknown {
+		return false
+	}
+	return writeSubmitGate(w, models.ErrUpstreamModeUnknown)
+}
+
+// rejectBySubmitGate 是各 HTTP 入口的第一行：现读一次模式，闸不放行就写响应并返回 true。
+func rejectBySubmitGate(w nethttp.ResponseWriter, settings any) bool {
+	err := models.CheckSubmitGate(settings)
+	return err != nil && writeSubmitGate(w, err)
 }
 
 // writeCloudError 把云端模式下估价的失败翻成给用户看的中文和状态码。

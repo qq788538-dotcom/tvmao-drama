@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"errors"
+	"strconv"
 )
 
 // CloudIdentity 是发起一次云端请求时的账号快照：云端用户 ID 和签发会话的云端地址。
@@ -10,9 +11,13 @@ import (
 type CloudIdentity struct {
 	UserID string
 	Origin string
+	// Epoch 是账号服务的身份世代号（见 ModeState.CloudEpoch）：同一个用户退出再登录也是新的世代，旧缓存不能沿用。
+	Epoch uint64
 }
 
-func (id CloudIdentity) key() string { return id.UserID + "\x00" + id.Origin }
+func (id CloudIdentity) key() string {
+	return id.UserID + "\x00" + id.Origin + "\x00" + strconv.FormatUint(id.Epoch, 10)
+}
 
 type cloudIdentityCtxKey struct{}
 

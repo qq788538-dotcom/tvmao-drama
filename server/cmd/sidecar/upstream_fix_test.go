@@ -101,13 +101,13 @@ func TestCloudGatewayRefusesWhenIdentityChangedBeforeRequest(t *testing.T) {
 	u := newUpApp(t, true, nil)
 	var calls atomic.Int32
 	g := cloudGateway{acct: u.acct, api: &countingModels{upCloud: u.cl, n: &calls}}
-	uid, origin, _ := u.acct.Identity()
+	uid, origin, epoch, _ := u.acct.IdentityEpoch()
 
-	ctx := models.WithCloudIdentity(context.Background(), models.CloudIdentity{UserID: uid, Origin: origin})
+	ctx := models.WithCloudIdentity(context.Background(), models.CloudIdentity{UserID: uid, Origin: origin, Epoch: epoch})
 	if _, err := g.Models(ctx); err != nil || calls.Load() != 1 {
 		t.Fatalf("身份一致应放行: %v calls=%d", err, calls.Load())
 	}
-	stale := models.WithCloudIdentity(context.Background(), models.CloudIdentity{UserID: "someone-else", Origin: origin})
+	stale := models.WithCloudIdentity(context.Background(), models.CloudIdentity{UserID: "someone-else", Origin: origin, Epoch: epoch})
 	if _, err := g.Models(stale); err == nil || !isIdentityChanged(err) {
 		t.Fatalf("身份不一致应拒绝: %v", err)
 	}

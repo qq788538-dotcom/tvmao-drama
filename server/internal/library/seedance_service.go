@@ -9,7 +9,6 @@ import (
 	neturl "net/url"
 	"strings"
 
-	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/seedance"
 )
 
@@ -105,6 +104,14 @@ func NewSeedanceService(repo SeedanceAssetsRepository, client seedanceAPI, signe
 // Configured 供前端在入口处提示「合规校验未启用」（GET /seedance/config）。
 func (s *SeedanceService) Configured() bool { return s.client.Configured() }
 
+// SubmitGate 把合规校验客户端的提交闸暴露给入口（HTTP、CLI），让它们在查素材之前先判。客户端没有闸（测试里的 fake）视为放行。
+func (s *SeedanceService) SubmitGate() error {
+	if g, ok := s.client.(interface{ SubmitGate() error }); ok {
+		return g.SubmitGate()
+	}
+	return nil
+}
+
 // ErrSeedanceDisabled：内置模型 seedance-asset 未启用或上游未配置，校验功能整体关闭。
 var ErrSeedanceDisabled = errors.New("合规校验未启用：内置模型 seedance-asset 未启用或上游地址、API Key 未配置")
 
@@ -163,11 +170,11 @@ func isLoopbackURL(raw string) bool {
 // 而不是把未校验的签名 URL 原样透传。注册调用免费，不做在途去重；应用崩溃遗留的
 // pending 行再点一次校验即可覆盖。
 func (s *SeedanceService) Submit(ctx context.Context, userID int64, objectKey, assetType string) (*SeedanceAsset, error) {
+	// 提交闸先于「是否启用」：云端模式下 Configured 是 false，但原因不是「没配置」，不能让用户去配置上游。
+	if err := s.SubmitGate(); err != nil {
+		return nil, err
+	}
 	if !s.client.Configured() {
-		// 云端模式下 Configured 是 false，但原因不是「没配置」：不能让用户去配置上游，要告诉他云端模式暂不支持。
-		if cm, ok := s.client.(interface{ CloudMode() bool }); ok && cm.CloudMode() {
-			return nil, models.ErrCloudModeUnsupported
-		}
 		return nil, ErrSeedanceDisabled
 	}
 	existing, err := s.repo.Get(objectKey)

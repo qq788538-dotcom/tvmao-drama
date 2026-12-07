@@ -3,6 +3,7 @@ package generation
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/qq788538-dotcom/tvmao-drama/server/internal/models"
 )
@@ -44,22 +45,18 @@ func (s *Service) upstreamCredentials(userID int64, model *models.ModelConfig) (
 	return apiKey, baseDomain, nil
 }
 
-// cloudModeActive 报告当前是不是云端模式。设置没带模式来源（单测、没接云端的装配）一律是自填。
-// 读模式出错时按「不是云端」处理：自填路径随后自己的读配置会报同一个错，不会因此多放行或多拦截什么。
-func (s *Service) cloudModeActive() bool {
-	src, ok := s.settings.(models.ModeSource)
-	if !ok {
-		return false
-	}
-	st, err := src.UpstreamMode()
-	return err == nil && st.Mode == models.ModeCloud
-}
+// SubmitGate 是所有会建任务的入口的第一道检查（Submit、SubmitTx，以及经它们的画布提交、CLI 运行、Agent 工具）：
+// 一个任务按提交那一刻的模式执行，云端模式在本版本里不接受任何生成任务，模式无法确定时也不接受，
+// 所以在入队、冻结、查模型之前就拒绝，不写任何库、不发请求。判定本身只在 models.CheckSubmitGate。
+func (s *Service) SubmitGate() error { return models.CheckSubmitGate(s.settings) }
 
-// rejectInCloudMode 是所有会建任务的入口的第一道检查：一个任务按提交那一刻的模式执行，
-// 云端模式在本版本里不接受任何生成任务，所以在入队、冻结、查模型之前就拒绝，不写任何库。
-func (s *Service) rejectInCloudMode() error {
-	if s.cloudModeActive() {
-		return models.ErrCloudModeUnsupported
-	}
-	return nil
+// modeGate 给后台路径用：只有 GateCustom 才该动手。
+func (s *Service) modeGate() models.SubmitGate { return models.ReadGate(s.settings) }
+
+// queuePausedSinceCustom 报告排队时钟是否还在「切回自填之后的一个超时时长」之内。
+// 自填任务在云端模式下排队是暂停，不是滞留：判滞留的起点是任务创建时间与「模式最近一次变为自填」中较晚的一个。
+// 切回之后不满一个超时时长，没有任何任务能满足「起点早于现在减超时时长」，整轮扫描直接跳过。
+func (s *Service) queuePausedSinceCustom() bool {
+	since, ok := models.CustomSince(s.settings)
+	return ok && time.Since(since) < time.Duration(s.queueStuckSec())*time.Second
 }

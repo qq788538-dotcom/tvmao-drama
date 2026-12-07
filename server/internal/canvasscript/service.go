@@ -223,9 +223,9 @@ var ErrTaskNotFound = errors.New("任务不存在")
 
 // Submit 校验并落任务，返回任务 id。
 func (s *Service) Submit(ctx context.Context, userID, projectID int64, nodeID, styleName, script string, durationSec int, model string, userTags []string) (int64, error) {
-	// 一个任务按提交那一刻的模式执行：云端模式在本版本里不接受剧本任务，入库之前就拒绝。
-	if s.cloudModeActive() {
-		return 0, userError(models.ErrCloudModeUnsupported.Error())
+	// 提交闸先于一切校验：云端模式和模式无法确定都在入库之前拒绝（HTTP 层映射成 409 和 503，不是校验类的 400）。
+	if err := s.SubmitGate(); err != nil {
+		return 0, err
 	}
 	script = strings.TrimSpace(script)
 	if script == "" {
@@ -338,20 +338,12 @@ func (s *Service) RunWorker(ctx context.Context) {
 	}
 }
 
-// cloudModeActive 报告当前是不是云端模式。设置没带模式来源（测试里的假设置）一律是自填；读模式出错按「不是云端」处理，
-// 随后解析上游时会再读一次并报同一个错。
-func (s *Service) cloudModeActive() bool {
-	src, ok := s.settings.(models.ModeSource)
-	if !ok {
-		return false
-	}
-	st, err := src.UpstreamMode()
-	return err == nil && st.Mode == models.ModeCloud
-}
+// SubmitGate 是剧本提交的提交闸（models.CheckSubmitGate），HTTP 入口在校验请求之前先调它。
+func (s *Service) SubmitGate() error { return models.CheckSubmitGate(s.settings) }
 
 func (s *Service) claimAndRun(ctx context.Context) {
-	// 云端模式下不领取：排队的任务是按自填提交的，等切回自填再跑；领了又放回只会空转。
-	if s.cloudModeActive() {
+	// 只有确定是自填才领取：云端模式下排队的任务是按自填提交的，等切回自填再跑；模式无法确定时什么都不做，等下一轮。
+	if models.ReadGate(s.settings) != models.GateCustom {
 		return
 	}
 	cfg, err := s.LoadConfig()
@@ -433,6 +425,15 @@ func (s *Service) execute(ctx context.Context, t *Task, cfg Config) {
 	}
 	global := models.GlobalWithKey(s.settings, func() (string, error) { return s.keys.Resolve(t.UserID) })
 	target, err := models.ResolveUpstream(mcfg, global)
+	if errors.Is(err, models.ErrUpstreamModeUnknown) {
+		// 领取之后才发现模式无法确认：和云端模式一样放回 pending、不计这次尝试，不判失败。
+		log.Printf("canvasscript: task=%d 无法确认上游模式，放回待执行", t.ID)
+		_, _ = s.db.ExecContext(dbCtx, `
+			UPDATE canvas_script_tasks SET status='pending', owner_instance=NULL, heartbeat_at=NULL,
+			       attempts=MAX(attempts-1, 0)
+			WHERE id=? AND status='running'`, t.ID)
+		return
+	}
 	if err != nil {
 		fail("读取上游配置失败，请稍后重试", err.Error())
 		return
