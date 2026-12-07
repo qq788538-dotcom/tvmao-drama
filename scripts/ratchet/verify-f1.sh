@@ -75,6 +75,12 @@ check() {
   fi
 }
 
+# 0. 建图前先把验证实例钉成自填模式：配了假云端地址的全新数据目录默认是云端模式，没有本地模型可选。
+#    只在实例是云端模式时写一个设置（PUT /api/v1/settings/upstream-mode），不建任务；已是自填、或旧代码没有这个概念时什么都不写。
+#    写操作只会落到上面 MIAOJU_ENDPOINT_DIR 指向的验证实例；那个变量没设或对不上时脚本会拒绝并报错。
+run upstream-mode.json node "$ROOT/scripts/lib/ratchet-upstream-mode.mjs" --state "$STATE"
+echo "上游模式：$(json "$OUT/upstream-mode.json" "d['action']")（${MIAOJU_ENDPOINT_DIR} 上的验证实例）" >> "$LOG"
+
 # 1. 一张 64×64 的纯色 PNG 当参考图（不需要任何外部文件）
 python3 - <<'PY'
 import struct, zlib
