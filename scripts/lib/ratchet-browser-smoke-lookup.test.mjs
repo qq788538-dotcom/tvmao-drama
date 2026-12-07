@@ -84,6 +84,50 @@ test('NODE_PATH 指向的目录里直接有 playwright：能找到', () => {
   assert.match(r.stderr, /FAKE_LAUNCH_REACHED:direct/, r.stderr);
 });
 
+test('布局：NODE_PATH 是相对路径（./tools），包在 tools/node_modules/playwright', () => {
+  const f = fakeRoot();
+  fakePlaywright(join(f.root, 'tools', 'node_modules', 'playwright'), 'relative');
+  const r = run(f, { bin: fakeBin('exit 1'), nodePath: './tools' });
+  assert.match(r.stderr, /FAKE_LAUNCH_REACHED:relative/, r.stderr);
+});
+
+test('布局：NODE_PATH 指向工作区子目录，包被提升到工作区根的 node_modules，从工作区外运行', () => {
+  const f = fakeRoot();
+  const ws = tmp('ratchet-ws-');
+  mkdirSync(join(ws, 'packages', 'qa'), { recursive: true });
+  fakePlaywright(join(ws, 'node_modules', 'playwright'), 'hoisted');
+  const r = run(f, { bin: fakeBin('exit 1'), nodePath: join(ws, 'packages', 'qa') });
+  assert.match(r.stderr, /FAKE_LAUNCH_REACHED:hoisted/, r.stderr);
+});
+
+test('顺序：当前目录的包优先于 NODE_PATH 里的包（base 的第一顺位不变）', () => {
+  const f = fakeRoot();
+  fakePlaywright(join(f.root, 'node_modules', 'playwright'), 'cwd');
+  const nm = join(tmp('ratchet-deps-'), 'node_modules');
+  fakePlaywright(join(nm, 'playwright'), 'np');
+  const r = run(f, { bin: fakeBin('exit 1'), nodePath: nm });
+  assert.match(r.stderr, /FAKE_LAUNCH_REACHED:cwd/, r.stderr);
+});
+
+test('顺序：NODE_PATH 里的包优先于 npm root -g 的包（base 能找到的，找到的是同一个包）', () => {
+  const f = fakeRoot();
+  const nm = join(tmp('ratchet-deps-'), 'node_modules');
+  fakePlaywright(join(nm, 'playwright'), 'np');
+  const g = join(tmp('ratchet-global-'), 'node_modules');
+  fakePlaywright(join(g, 'playwright'), 'npm-global');
+  const r = run(f, { bin: fakeBin(`echo "${g}"`), nodePath: nm });
+  assert.match(r.stderr, /FAKE_LAUNCH_REACHED:np/, r.stderr);
+});
+
+test('顺序：NODE_PATH 子目录自己有包时，比提升到上层的包优先（最近的优先，和 base 一致）', () => {
+  const f = fakeRoot();
+  const ws = tmp('ratchet-ws-');
+  fakePlaywright(join(ws, 'packages', 'qa', 'node_modules', 'playwright'), 'nearest');
+  fakePlaywright(join(ws, 'node_modules', 'playwright'), 'hoisted');
+  const r = run(f, { bin: fakeBin('exit 1'), nodePath: join(ws, 'packages', 'qa') });
+  assert.match(r.stderr, /FAKE_LAUNCH_REACHED:nearest/, r.stderr);
+});
+
 test('仓库本地和全局都有：仓库本地优先（base 的解析仍是第一顺位）', () => {
   const f = fakeRoot();
   fakePlaywright(join(f.root, 'node_modules', 'playwright'), 'local');

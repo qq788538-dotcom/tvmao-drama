@@ -2,8 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -219,5 +219,19 @@ test('通过符号链接路径运行：行为和从真实路径运行一致（�
   } finally {
     for (const inst of dirs) inst.cleanup();
     rmSync(dirname(link), { recursive: true, force: true });
+  }
+});
+
+test('监听端口失败时，符号链接测试不在临时目录里留下目录和链接', { skip: process.env.RATCHET_LISTEN_FAIL_CHILD === '1' }, () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'ratchet-um-scratch-'));
+  try {
+    spawnSync(
+      process.execPath,
+      ['--import', join(ROOT, 'scripts', 'lib', 'ratchet-test-listen-fail.mjs'), '--test-name-pattern=符号链接', join(ROOT, 'scripts', 'lib', 'ratchet-upstream-mode.test.mjs')],
+      { env: { PATH: process.env.PATH, TMPDIR: scratch, RATCHET_LISTEN_FAIL_CHILD: '1' }, encoding: 'utf8', timeout: 30000 },
+    );
+    assert.deepEqual(readdirSync(scratch), []);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });
