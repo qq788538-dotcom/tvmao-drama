@@ -15,7 +15,8 @@
 // 不计费：只打开页面、截图，不点击任何生成按钮。
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { redact } from '../lib/ratchet-browser.mjs';
 
@@ -26,11 +27,29 @@ function arg(name, fallback) {
   return i > 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
 }
 
+// 全局安装路径：NODE_PATH（可含多个，用平台分隔符隔开）、npm 的全局 node_modules（Homebrew 的 Node 在 /opt/homebrew/lib/node_modules）。
+function globalModuleDirs() {
+  const dirs = (process.env.NODE_PATH || '').split(delimiter).filter(Boolean);
+  const npm = spawnSync('npm', ['root', '-g'], { encoding: 'utf8' });
+  if (npm.status === 0 && npm.stdout.trim()) dirs.push(npm.stdout.trim());
+  return dirs;
+}
+
 function loadPlaywright() {
   const require = createRequire(import.meta.url);
-  for (const base of [ROOT, process.cwd(), process.env.NODE_PATH].filter(Boolean)) {
+  for (const base of [ROOT, process.cwd()]) {
     try {
       return require(require.resolve('playwright', { paths: [base] }));
+    } catch {
+      // 试下一个
+    }
+  }
+  // 全局安装的包不在上面的解析路径里：直接按目录找
+  const tried = [];
+  for (const dir of globalModuleDirs()) {
+    tried.push(dir);
+    try {
+      return require(join(dir, 'playwright'));
     } catch {
       // 试下一个
     }
@@ -38,7 +57,8 @@ function loadPlaywright() {
   try {
     return require('playwright');
   } catch {
-    throw new Error('找不到 playwright：npm i -g playwright && npx playwright install chromium');
+    const where = tried.length ? `；已找过全局目录：${tried.join('、')}` : '';
+    throw new Error(`找不到 playwright${where}。先 npm i -g playwright && npx playwright install chromium`);
   }
 }
 
