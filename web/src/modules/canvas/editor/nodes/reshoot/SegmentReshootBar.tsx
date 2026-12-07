@@ -23,6 +23,7 @@ import {
 } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -70,6 +71,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
 
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿重拍模型(写死 RESHOOT_MODEL_ID)
   // 的 uiSchema 铺默认参数。模型中心没配它时工具条已拦,这里兜底再查一次。
+  const gate = useUpstreamGate();
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
@@ -146,7 +148,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
   const submitTip = wholeTooLong
     ? `源视频超过 ${RESHOOT_WHOLE_MAX_SEC} 秒,请在时间轴上点选要重拍的片段`
     : !modelReady
-      ? `模型中心未配置 ${RESHOOT_MODEL_ID}`
+      ? gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : `模型中心未配置 ${RESHOOT_MODEL_ID}`
       : null;
 
   const submit = useCallback(async () => {
@@ -156,7 +158,7 @@ export function SegmentReshootBar({ nodeId, url }: { nodeId: string; url: string
     if (!src) return;
     const model = (modelsQuery.data ?? []).find((m) => m.modelId === RESHOOT_MODEL_ID);
     if (!model) {
-      message.warning(`模型中心未配置 ${RESHOOT_MODEL_ID},无法使用片段重拍`);
+      message.warning(gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : `模型中心未配置 ${RESHOOT_MODEL_ID},无法使用片段重拍`);
       return;
     }
     setPhase('processing');

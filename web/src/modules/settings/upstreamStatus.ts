@@ -45,6 +45,8 @@ export async function fetchUpstreamSnapshot(): Promise<UpstreamSnapshot> {
 export const CLOUD_SIGN_IN_LABEL = '登录后使用';
 export const CLOUD_SUBMIT_COMING_SOON = '云端生成即将支持，暂时不能提交';
 export const CLOUD_SUBMIT_NEEDS_SIGN_IN = '请先登录云端账号';
+/** 与 sidecar 的 ErrCloudModeUnsupported 同一句：云端模式下尚未支持的入口统一给这句，不让云端用户去模型中心配置。 */
+export const CLOUD_MODE_UNSUPPORTED = '当前是云端模式，这项功能暂不支持云端，云端生成即将上线。要现在使用，请在「设置 → 模型中心 → 高级」里切换为自填网关';
 export const UPSTREAM_STATUS_LOADING = '正在确认上游模式…';
 export const UPSTREAM_STATUS_FAILED = '无法确认上游模式，正在自动重试';
 

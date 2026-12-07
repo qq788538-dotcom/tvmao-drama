@@ -34,6 +34,7 @@ import { useQuery } from '@tanstack/react-query';
 import { listRuntimeModels } from '@/shared/api';
 import { executeAudioSeparate } from './audiosep/executeAudioSeparate';
 import { useCanvasStore } from '../store';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 import { spawnPostprocessNode } from './useMediaNodeMenu';
 import { VideoTrimBar } from './trim/VideoTrimBar';
 import { isTrimSupported } from './trim/videoTrim';
@@ -128,6 +129,7 @@ export function VideoActionsBar({
   // 重拍/续写模型都写死(RESHOOT_MODEL_ID / CONTINUATION_MODEL_ID),唯一的
   // 前置条件是模型中心配了对应 id——与 GenVideoNode 同 queryKey 共享一份
   // 模型目录缓存,不随节点选中反复打请求。
+  const gate = useUpstreamGate();
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
@@ -249,6 +251,10 @@ export function VideoActionsBar({
               message.error('当前浏览器不支持片段重拍,请使用新版 Chrome/Edge');
               return;
             }
+            if (gate.mode === 'cloud') {
+              message.warning(CLOUD_MODE_UNSUPPORTED);
+              return;
+            }
             if (!modelsQuery.data) {
               message.warning('模型目录加载中,请稍后再试');
               return;
@@ -306,6 +312,10 @@ export function VideoActionsBar({
             // 与「剪辑」同一条 WebCodecs 依赖(filmstrip 抽帧 + 切片转码)。
             if (!isTrimSupported()) {
               message.error('当前浏览器不支持智能续写,请使用新版 Chrome/Edge');
+              return;
+            }
+            if (gate.mode === 'cloud') {
+              message.warning(CLOUD_MODE_UNSUPPORTED);
               return;
             }
             if (!modelsQuery.data) {

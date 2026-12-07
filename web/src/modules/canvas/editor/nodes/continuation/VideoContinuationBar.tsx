@@ -17,6 +17,7 @@ import { Check, Loader2, X } from 'lucide-react';
 import { listRuntimeModels, uploadAsset, currentProjectId } from '@/shared/api';
 import { verifySeedanceAndRefresh } from '../seedanceVerify';
 import { useCanvasStore } from '../../store';
+import { CLOUD_MODE_UNSUPPORTED, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 import { persistNodeById } from '../../persistence/canvasMutations';
 import { modelSettingDefaults } from '../../utils/generationInputs';
 import { extractFilmstrip, trimVideo } from '../trim/videoTrim';
@@ -54,6 +55,7 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
   const dragRef = useRef<{ kind: DragKind; x0: number; sel0: ContinuationSelection } | null>(null);
 
   // 与 GenVideoNode 同 queryKey 共享缓存;要拿续写模型的 uiSchema 铺默认参数。
+  const gate = useUpstreamGate();
   const modelsQuery = useQuery({
     queryKey: ['runtime-models'],
     queryFn: listRuntimeModels,
@@ -132,7 +134,7 @@ export function VideoContinuationBar({ nodeId, url }: { nodeId: string; url: str
     const model = (modelsQuery.data ?? []).find((m) => m.modelId === CONTINUATION_MODEL_ID);
     if (!model) {
       // 入口按钮已拦过一次;走到这说明模型在打开面板后被后台下线,给同一句提示。
-      message.warning('模型中心未启用智能续写模型');
+      message.warning(gate.mode === 'cloud' ? CLOUD_MODE_UNSUPPORTED : '模型中心未启用智能续写模型');
       return;
     }
     setPhase('processing');

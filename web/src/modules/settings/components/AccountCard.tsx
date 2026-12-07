@@ -3,6 +3,7 @@ import { Alert, App as AntApp, Button, Card, Descriptions, Space, Typography } f
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { openExternal } from '@/shared/openExternal';
 import { errorText } from '../api';
+import { invalidateAfterSettingsChange } from '../invalidate';
 import { getAccount, logout, startLogin, type AccountView } from '../accountApi';
 
 /** 登录中每 0.5 秒问一次 sidecar（用户在系统浏览器里完成登录后，状态会变）；窗口重新获得焦点时另外立刻问一次。已登录时隔一分钟刷新余额，顺带发现令牌失效。 */
@@ -56,6 +57,16 @@ export function AccountCard() {
     networkMode: 'always',
   });
   const refresh = () => qc.invalidateQueries({ queryKey: ['account'] });
+
+  // 账号变化（退出、登录成功、换号）立即作废并重取上游状态和运行时模型列表：
+  // 画布节点读的是它们，等 60 秒轮询会让退出后的节点继续显示旧账号的云端模型。首次读到状态不算变化。
+  const identity = account.data ? `${account.data.status}:${account.data.status === 'signedIn' ? (account.data.userId ?? '') : ''}` : undefined;
+  const lastIdentity = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (identity === undefined) return;
+    if (lastIdentity.current !== undefined && lastIdentity.current !== identity) invalidateAfterSettingsChange(qc);
+    lastIdentity.current = identity;
+  }, [identity, qc]);
   const fetchNow = () => {
     if (mutating.current === 0) void account.refetch();
   };
@@ -99,6 +110,7 @@ export function AccountCard() {
     onSuccess: (v) => {
       end();
       qc.setQueryData(['account'], v);
+      invalidateAfterSettingsChange(qc);
     },
     onError: (e) => {
       end();
