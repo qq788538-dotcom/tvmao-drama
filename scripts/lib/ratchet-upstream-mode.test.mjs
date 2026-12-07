@@ -45,9 +45,10 @@ function fakeSidecar(initial) {
       res.writeHead(404).end();
     });
   });
-  return new Promise((ok) =>
-    server.listen(0, '127.0.0.1', () => ok({ state, port: server.address().port, close: () => server.close() })),
-  );
+  return new Promise((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', () => ok({ state, port: server.address().port, close: () => server.close() }));
+  });
 }
 
 function instance(port, over = {}) {
@@ -195,11 +196,12 @@ function runHelper(scriptPath, inst, statePath) {
 }
 
 test('通过符号链接路径运行：行为和从真实路径运行一致（成功和拒绝都一样）', async () => {
-  const link = join(mkdtempSync(join(tmpdir(), 'ratchet-um-link-')), 'repo');
-  symlinkSync(ROOT, link);
-  const linkedHelper = join(link, 'scripts', 'lib', 'ratchet-upstream-mode.mjs');
+  const linkDir = mkdtempSync(join(tmpdir(), 'ratchet-um-link-'));
   const dirs = [];
   try {
+    const link = join(linkDir, 'repo');
+    symlinkSync(ROOT, link);
+    const linkedHelper = join(link, 'scripts', 'lib', 'ratchet-upstream-mode.mjs');
     for (const ownDataDir of [true, false]) {
       const results = [];
       for (const script of [HELPER, linkedHelper]) {
@@ -218,7 +220,7 @@ test('通过符号链接路径运行：行为和从真实路径运行一致（�
     }
   } finally {
     for (const inst of dirs) inst.cleanup();
-    rmSync(dirname(link), { recursive: true, force: true });
+    rmSync(linkDir, { recursive: true, force: true });
   }
 });
 

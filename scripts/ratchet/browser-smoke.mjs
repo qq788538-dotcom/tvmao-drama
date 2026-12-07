@@ -40,18 +40,34 @@ function globalModuleDirs() {
 
 function loadPlaywright() {
   const require = createRequire(import.meta.url);
-  for (const base of [ROOT, process.cwd()]) {
+  // 第一顺位：和改动前完全一样，让 Node 自己的模块解析去找（仓库、当前目录、整个 NODE_PATH 串；NODE_PATH 由 Node 处理）。
+  for (const base of [ROOT, process.cwd(), process.env.NODE_PATH].filter(Boolean)) {
     try {
       return require(require.resolve('playwright', { paths: [base] }));
     } catch {
       // 试下一个
     }
   }
-  // 全局安装的包不在上面的解析路径里：按目录找。每个目录既试 <目录>/playwright，也试 <目录>/node_modules/playwright
-  // （NODE_PATH=/deps、包装在 /deps/node_modules/playwright 的写法）。
+  try {
+    return require('playwright');
+  } catch {
+    // 第一顺位没找到，往下
+  }
+  // 第二顺位：对 NODE_PATH 的每个目录（相对路径按当前目录转成绝对路径）和 npm root -g，
+  // 从那个目录出发用 Node 的解析算法找，会沿父目录的 node_modules 向上（工作区提升依赖的布局）。
   const tried = [];
-  for (const dir of globalModuleDirs()) {
+  const dirs = globalModuleDirs().map((d) => resolve(d));
+  for (const dir of dirs) {
     tried.push(dir);
+    try {
+      const fromDir = createRequire(join(dir, '__ratchet_lookup__.cjs'));
+      return fromDir(fromDir.resolve('playwright'));
+    } catch {
+      // 试下一个
+    }
+  }
+  // 第三顺位：固定拼接。<目录>/playwright（目录本身不叫 node_modules 的全局目录），<目录>/node_modules/playwright。
+  for (const dir of dirs) {
     for (const candidate of [join(dir, 'playwright'), join(dir, 'node_modules', 'playwright')]) {
       try {
         return require(candidate);
@@ -60,14 +76,10 @@ function loadPlaywright() {
       }
     }
   }
-  try {
-    return require('playwright');
-  } catch {
-    const where = tried.length
-      ? `；已找过全局目录：${tried.join('、')}`
-      : '；没有可查的全局目录（NODE_PATH 没设，npm root -g 也没给出目录）';
-    throw new Error(`找不到 playwright${where}。先 npm i -g playwright && npx playwright install chromium`);
-  }
+  const where = tried.length
+    ? `；已找过全局目录：${tried.join('、')}`
+    : '；没有可查的全局目录（NODE_PATH 没设，npm root -g 也没给出目录）';
+  throw new Error(`找不到 playwright${where}。先 npm i -g playwright && npx playwright install chromium`);
 }
 
 async function main() {

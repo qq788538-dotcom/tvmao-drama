@@ -4,16 +4,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mkdtempOutsideRepo } from './ratchet-test-tmp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const made = [];
 
+// 临时目录不能落在仓库目录树里（TMPDIR 指进仓库时会退到系统临时目录），否则 Node 向上解析会找到仓库里真实的 playwright。
 function tmp(prefix) {
-  const d = mkdtempSync(join(tmpdir(), prefix));
+  const d = mkdtempOutsideRepo(REPO, prefix);
   made.push(d);
   return d;
 }
