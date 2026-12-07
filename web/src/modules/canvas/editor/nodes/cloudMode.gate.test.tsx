@@ -108,6 +108,27 @@ describe.each(CASES)('$name 云端模式', (c) => {
     expect(vi.mocked(submitCanvasTask)).not.toHaveBeenCalled();
   });
 
+  it('上游状态还没返回：提交按钮不可用（不放行）', async () => {
+    vi.mocked(api.get).mockReturnValue(new Promise(() => {}) as never);
+    wrap(c.el());
+    expect(await screen.findByText(c.model.name)).toBeInTheDocument();
+    await waitFor(() => expect(submit()).toBeDisabled());
+    expect(vi.mocked(submitCanvasTask)).not.toHaveBeenCalled();
+  });
+
+  it('上游状态加载失败：提交按钮不可用，说明会自动重试', async () => {
+    vi.mocked(api.get).mockRejectedValue(new Error('network'));
+    wrap(c.el());
+    expect(await screen.findByText(c.model.name)).toBeInTheDocument();
+    await waitFor(() => expect(vi.mocked(api.get)).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((r) => window.setTimeout(r, 50));
+    });
+    expect(submit()).toBeDisabled();
+    if (c.name === 'TextGenPanel') expect(submit()).toHaveAttribute('title', expect.stringContaining('重试'));
+    expect(vi.mocked(submitCanvasTask)).not.toHaveBeenCalled();
+  });
+
   it('云端列表过期：模型下拉里标出可能已过期', async () => {
     serve(cloudStale);
     wrap(c.el());

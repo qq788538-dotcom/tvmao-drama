@@ -38,7 +38,12 @@ type upCloud struct {
 	modelCalls atomic.Int32
 	estCredits int64
 	token      atomic.Value // string；空则用默认令牌
+	estErr     atomic.Value // errBox：非空错误则估价返回它
 }
+
+type errBox struct{ err error }
+
+func (c *upCloud) setEstimateErr(err error) { c.estErr.Store(errBox{err}) }
 
 func (c *upCloud) setToken(tok string) { c.token.Store(tok) }
 
@@ -66,6 +71,9 @@ func (c *upCloud) Models(context.Context) ([]cloud.Model, error) {
 	return c.models, nil
 }
 func (c *upCloud) Estimate(_ context.Context, req cloud.EstimateRequest) (*cloud.Estimate, error) {
+	if b, ok := c.estErr.Load().(errBox); ok && b.err != nil {
+		return nil, b.err
+	}
 	return &cloud.Estimate{ModelID: req.ModelID, Credits: c.estCredits}, nil
 }
 
@@ -228,7 +236,7 @@ func TestUpgradedUserWithKeyStaysCustomAndNeverAsksCloud(t *testing.T) {
 	if _, body := u.do(t, "GET", "/api/v1/models", upWebToken, ""); !isLocalList(modelIDs(t, body)) {
 		t.Fatalf("升级用户应看到本地模型: %s", body)
 	}
-	if _, body := u.do(t, "GET", "/api/v1/settings/general", upWebToken, ""); !strings.Contains(body, `"upstreamMode":"custom"`) || !strings.Contains(body, `"upstreamModeExplicit":false`) {
+	if _, body := u.do(t, "GET", "/api/v1/settings/general", upWebToken, ""); !strings.Contains(body, `"upstreamMode":"custom"`) || !strings.Contains(body, `"upstreamModeExplicit":true`) {
 		t.Fatalf("%s", body)
 	}
 	if u.cl.modelCalls.Load() != 0 {

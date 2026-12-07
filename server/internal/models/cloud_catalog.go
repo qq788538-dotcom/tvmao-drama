@@ -22,6 +22,9 @@ const (
 	catalogFetchTimeout = 8 * time.Second
 	// estimateTimeout：一次估价的时限。
 	estimateTimeout = 8 * time.Second
+	// maxCloudModels 是接受云端模型条数的上限；maxCloudUISchemaBytes 是单个模型 uiSchema 的字节上限，超了丢弃该模型的 uiSchema。
+	maxCloudModels        = 500
+	maxCloudUISchemaBytes = 64 << 10
 )
 
 // 给用户看的原因。不含云端错误原文，也不含令牌。
