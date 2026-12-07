@@ -19,13 +19,15 @@ test('TMPDIR 在仓库内、且仓库目录树里有 playwright：查找测试�
     writeFileSync(join(pkg, 'index.js'), "exports.chromium = { launch: async () => { throw new Error('FAKE_LAUNCH_REACHED:repo-tree'); } };\n");
     const tmpInRepo = join(inRepo, 't');
     mkdirSync(tmpInRepo);
-    const r = spawnSync(process.execPath, [LOOKUP_TEST], {
+    // 显式指定 tap 报告格式：默认格式随终端/Node 版本变化（终端是 spec 的 "ℹ fail 0"，CI 非终端是 tap 的 "# fail 0"）。
+    const r = spawnSync(process.execPath, ['--test-reporter=tap', LOOKUP_TEST], {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmpInRepo },
       encoding: 'utf8',
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /ℹ fail 0/, r.stdout);
-    assert.doesNotMatch(r.stdout, /ℹ pass 0\b/, r.stdout);
+    assert.match(r.stdout, /^# fail 0$/m, r.stdout);
+    const pass = /^# pass (\d+)$/m.exec(r.stdout);
+    assert.ok(pass && Number(pass[1]) > 0, `没有跑到任何用例：${r.stdout}`);
   } finally {
     rmSync(inRepo, { recursive: true, force: true });
   }
