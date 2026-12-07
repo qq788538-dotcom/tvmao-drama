@@ -75,15 +75,22 @@ func TestResolveUpstreamModeUnknownIsNotCustom(t *testing.T) {
 
 func TestCustomSince(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	if got, ok := CustomSince(mapSettings{SettingUpstreamCustomSince: now.Format(time.RFC3339)}); !ok || !got.Equal(now) {
-		t.Fatalf("%v %v", got, ok)
+	if got, ok, err := CustomSince(mapSettings{SettingUpstreamCustomSince: now.Format(time.RFC3339)}); err != nil || !ok || !got.Equal(now) {
+		t.Fatalf("%v %v %v", got, ok, err)
 	}
-	for _, bad := range []string{"", "yesterday", "2020-01-02 03:04:05"} {
-		if _, ok := CustomSince(mapSettings{SettingUpstreamCustomSince: bad}); ok {
-			t.Errorf("%q 不该被当成有效时刻", bad)
+	// 没有这条记录：不是错误，也没有暂停。
+	for _, none := range []mapSettings{{}, {SettingUpstreamCustomSince: ""}, {SettingUpstreamCustomSince: "  "}} {
+		if _, ok, err := CustomSince(none); ok || err != nil {
+			t.Errorf("%v 应是没有记录, ok=%v err=%v", none, ok, err)
 		}
 	}
-	if _, ok := CustomSince(nil); ok {
+	// 值解析不了：是错误，不能当成没有记录。
+	for _, bad := range []string{"yesterday", "2020-01-02 03:04:05"} {
+		if _, ok, err := CustomSince(mapSettings{SettingUpstreamCustomSince: bad}); ok || err == nil {
+			t.Errorf("%q 应报错, ok=%v err=%v", bad, ok, err)
+		}
+	}
+	if _, ok, err := CustomSince(nil); ok || err != nil {
 		t.Fatal("nil")
 	}
 }

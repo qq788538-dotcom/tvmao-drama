@@ -56,7 +56,11 @@ func (s *Service) modeGate() models.SubmitGate { return models.ReadGate(s.settin
 // queuePausedSinceCustom 报告排队时钟是否还在「切回自填之后的一个超时时长」之内。
 // 自填任务在云端模式下排队是暂停，不是滞留：判滞留的起点是任务创建时间与「模式最近一次变为自填」中较晚的一个。
 // 切回之后不满一个超时时长，没有任何任务能满足「起点早于现在减超时时长」，整轮扫描直接跳过。
-func (s *Service) queuePausedSinceCustom() bool {
-	since, ok := models.CustomSince(s.settings)
-	return ok && time.Since(since) < time.Duration(s.queueStuckSec())*time.Second
+// 读不出或解析不了切回时刻时返回错误，由调用方放弃这一轮：不能当成没有暂停去判超时退款。
+func (s *Service) queuePausedSinceCustom() (bool, error) {
+	since, ok, err := models.CustomSince(s.settings)
+	if err != nil {
+		return false, err
+	}
+	return ok && time.Since(since) < time.Duration(s.queueStuckSec())*time.Second, nil
 }

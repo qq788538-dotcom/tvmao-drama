@@ -293,9 +293,15 @@ func (s *Service) applyRealPersonRefs(userID int64, model *models.ModelConfig, i
 	}
 	genKey, genBase, gerr := s.upstreamCredentials(userID, model)
 	assetKey, assetBase, aerr := s.upstreamCredentials(userID, assetModel)
-	// 云端模式：不是"上游不一致"，如实说云端暂不支持。
+	// 提交闸的两种拒绝（云端模式、模式无法确定）原样往上传：不是"上游不一致"。
+	// 队列据此把已领取的任务放回，不计尝试、不退款。
 	if errors.Is(gerr, models.ErrCloudModeUnsupported) || errors.Is(aerr, models.ErrCloudModeUnsupported) {
 		return nil, models.ErrCloudModeUnsupported
+	}
+	for _, e := range []error{gerr, aerr} {
+		if errors.Is(e, models.ErrUpstreamModeUnknown) {
+			return nil, e
+		}
 	}
 	if gerr != nil || aerr != nil || models.UpstreamFingerprint(genBase, genKey) != models.UpstreamFingerprint(assetBase, assetKey) {
 		return nil, ErrVerifiedAssetUpstreamMismatch

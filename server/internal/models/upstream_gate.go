@@ -2,6 +2,7 @@ package models
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -70,18 +71,23 @@ func CheckSubmitGate(settings any) error { return ReadGate(settings).Err() }
 // 自填任务在云端模式下排队是暂停，不是滞留：排队超时从这个时刻起算（见 generation.SweepStuckQueued）。
 const SettingUpstreamCustomSince = "upstream_custom_since"
 
-// CustomSince 读 SettingUpstreamCustomSince。没有、读不出或格式不对都返回 ok=false（按没有暂停处理）。
-func CustomSince(settings UpstreamSettings) (time.Time, bool) {
+// CustomSince 读 SettingUpstreamCustomSince。没有这条记录（空值，从未进入过云端模式）返回 ok=false、err=nil；
+// 读取出错或值解析不了返回 err：调用方不能把它当成「没有记录」，否则会按任务创建时间提前判超时。
+func CustomSince(settings UpstreamSettings) (t time.Time, ok bool, err error) {
 	if settings == nil {
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
 	raw, err := settings.Get(SettingUpstreamCustomSince)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, false, fmt.Errorf("读 %s: %w", SettingUpstreamCustomSince, err)
 	}
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false, nil
+	}
+	t, err = time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, false, fmt.Errorf("解析 %s=%q: %w", SettingUpstreamCustomSince, raw, err)
 	}
-	return t, true
+	return t, true, nil
 }

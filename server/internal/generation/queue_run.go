@@ -212,6 +212,12 @@ func (s *Service) SweepStuckQueued() {
 	if gate == models.GateUnknown {
 		return // 模式无法确定：不判超时、不退款，等下一轮
 	}
+	// 切回自填的时刻读不出或解析不了：不知道有没有暂停，这一轮什么都不做（不判超时、不退款），下一轮再看。
+	paused, err := s.queuePausedSinceCustom()
+	if err != nil {
+		log.Printf("[gen-queue] 读切回自填时刻失败，本轮不巡检排队超时: %v", err)
+		return
+	}
 	// 先兜住"根本没进队列"的那批：它们连下面这条扫描都够不着。
 	s.sweepSinklessQueued()
 
@@ -220,7 +226,7 @@ func (s *Service) SweepStuckQueued() {
 		return
 	}
 	// 切回自填之后的一个超时时长之内，云端期间的暂停不计入滞留。
-	if s.queuePausedSinceCustom() {
+	if paused {
 		return
 	}
 
