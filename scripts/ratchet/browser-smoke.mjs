@@ -15,7 +15,8 @@
 // 不计费：只打开页面、截图，不点击任何生成按钮。
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { redact } from '../lib/ratchet-browser.mjs';
 
@@ -26,8 +27,20 @@ function arg(name, fallback) {
   return i > 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
 }
 
+// npm root -g 偶尔很慢或卡住：给个上限，超时或失败就跳过这一来源。
+const NPM_ROOT_TIMEOUT_MS = 3000;
+
+// 全局安装路径：NODE_PATH（可含多个，用平台分隔符隔开）、npm 的全局 node_modules（Homebrew 的 Node 在 /opt/homebrew/lib/node_modules）。
+function globalModuleDirs() {
+  const dirs = (process.env.NODE_PATH || '').split(delimiter).filter(Boolean);
+  const npm = spawnSync('npm', ['root', '-g'], { encoding: 'utf8', timeout: NPM_ROOT_TIMEOUT_MS });
+  if (npm.status === 0 && npm.stdout.trim()) dirs.push(npm.stdout.trim());
+  return dirs;
+}
+
 function loadPlaywright() {
   const require = createRequire(import.meta.url);
+  // 第一顺位：和改动前完全一样，让 Node 自己的模块解析去找（仓库、当前目录、整个 NODE_PATH 串；NODE_PATH 由 Node 处理）。
   for (const base of [ROOT, process.cwd(), process.env.NODE_PATH].filter(Boolean)) {
     try {
       return require(require.resolve('playwright', { paths: [base] }));
@@ -38,8 +51,35 @@ function loadPlaywright() {
   try {
     return require('playwright');
   } catch {
-    throw new Error('找不到 playwright：npm i -g playwright && npx playwright install chromium');
+    // 第一顺位没找到，往下
   }
+  // 第二顺位：对 NODE_PATH 的每个目录（相对路径按当前目录转成绝对路径）和 npm root -g，
+  // 从那个目录出发用 Node 的解析算法找，会沿父目录的 node_modules 向上（工作区提升依赖的布局）。
+  const tried = [];
+  const dirs = globalModuleDirs().map((d) => resolve(d));
+  for (const dir of dirs) {
+    tried.push(dir);
+    try {
+      const fromDir = createRequire(join(dir, '__ratchet_lookup__.cjs'));
+      return fromDir(fromDir.resolve('playwright'));
+    } catch {
+      // 试下一个
+    }
+  }
+  // 第三顺位：固定拼接。<目录>/playwright（目录本身不叫 node_modules 的全局目录），<目录>/node_modules/playwright。
+  for (const dir of dirs) {
+    for (const candidate of [join(dir, 'playwright'), join(dir, 'node_modules', 'playwright')]) {
+      try {
+        return require(candidate);
+      } catch {
+        // 试下一个
+      }
+    }
+  }
+  const where = tried.length
+    ? `；已找过全局目录：${tried.join('、')}`
+    : '；没有可查的全局目录（NODE_PATH 没设，npm root -g 也没给出目录）';
+  throw new Error(`找不到 playwright${where}。先 npm i -g playwright && npx playwright install chromium`);
 }
 
 async function main() {
