@@ -19,6 +19,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -42,6 +43,7 @@ const (
 	CodeInsufficientBalance   = "INSUFFICIENT_BALANCE"
 	CodeModelNotFound         = "MODEL_NOT_FOUND"
 	CodeGenerationNotFound    = "GENERATION_NOT_FOUND"
+	CodeNotFound              = "NOT_FOUND"
 	CodeInvalidRequest        = "INVALID_REQUEST"
 	CodeCodeInvalid           = "CODE_INVALID"
 	CodeFileTooLarge          = "FILE_TOO_LARGE"
@@ -147,6 +149,13 @@ func NewClient(opts Options) (*Client, error) {
 		hc = &cp
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// http.Client 在 CheckRedirect 之前就会解析 Location，格式错误时返回带原始 Location 的错误。
+	// 在 Transport 外面去掉 3xx 的 Location，让任何 3xx 都原样回到 do()，由它统一返回 ErrUnexpectedRedirect。
+	next := hc.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	hc.Transport = noLocationTransport{next}
 	c := &Client{
 		origin:        origin,
 		token:         opts.Token,
@@ -161,6 +170,18 @@ func NewClient(opts Options) (*Client, error) {
 		c.uploadTimeout = defaultUploadTimeout
 	}
 	return c, nil
+}
+
+// noLocationTransport 只改响应头，不碰连接、不改重试行为。
+type noLocationTransport struct{ next http.RoundTripper }
+
+func (t noLocationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Header = resp.Header.Clone()
+		resp.Header.Del("Location")
+	}
+	return resp, err
 }
 
 func normalizeOrigin(raw string) (string, error) {
@@ -398,9 +419,10 @@ func (c *Client) GetGeneration(ctx context.Context, id string) (*Generation, err
 // UploadTemp 把一个文件临时放到云端，换一个 24 小时内可公网读取的地址。
 // contentType 为空时按 application/octet-stream 上传。r 被流式读取，不会整个读进内存。
 //
-// 请求带 Expect: 100-continue：云端在读请求体之前就判定超限（413）时，客户端收到响应就不再发请求体，
-// 调用方拿到的是 FILE_TOO_LARGE 而不是写到一半的 broken pipe。这依赖 Transport 的 ExpectContinueTimeout
-// （默认 Transport 是 1 秒；自定义 Transport 没设就不等，仍可能写失败）。
+// 请求带 Expect: 100-continue，让云端有机会在收请求体之前就拒绝（例如 413），这时客户端不发请求体，
+// 调用方拿到 FILE_TOO_LARGE 而不是写到一半的 broken pipe。但这只是机会，不是保证：对持久连接，
+// 或自定义 Transport 没设 ExpectContinueTimeout（不等 100 就直接发）时，请求体仍可能被发出一部分或全部。
+// 调用方不能依赖它省流量。
 func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r io.Reader) (*Upload, error) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -439,7 +461,7 @@ func (c *Client) UploadTemp(ctx context.Context, filename, contentType string, r
 
 // ChatBaseURL 给 OpenAI 兼容客户端用：返回 base URL（已含 /api/v1/desktop/v1）和当前令牌，
 // 令牌当作 API key，对话请求由 OpenAI 兼容客户端自己发。这里不发请求，所以没有 401。
-// 对话没有幂等键，流中途断开按网络错误处理，不要自动重试。
+// 对话没有幂等键，流中途断开按网络错误处理，不要自动重试（也不会被连接层重发）。
 func (c *Client) ChatBaseURL(ctx context.Context) (baseURL, token string, err error) {
 	if c.origin == "" {
 		return "", "", ErrNotConfigured
@@ -539,15 +561,16 @@ func (c *Client) do(ctx context.Context, spec request, out any) error {
 	}
 	defer resp.Body.Close()
 
+	// 3xx 先于读响应体判断：体读不出来也不影响归类，错误文本不含 Location
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w（HTTP %d）", ErrUnexpectedRedirect, resp.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return wrapTransportError(err)
 	}
 	if len(data) > maxResponseBytes {
 		return errors.New("云端响应过大")
-	}
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return fmt.Errorf("%w（HTTP %d）", ErrUnexpectedRedirect, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return parseAPIError(resp.StatusCode, data)
@@ -582,6 +605,10 @@ func parseAPIError(status int, data []byte) error {
 	ae := &APIError{Status: status}
 	if json.Unmarshal(data, &body) == nil && body.Error.Code != "" {
 		ae.Code = body.Error.Code
+		if !codeShape.MatchString(ae.Code) {
+			// 云端给的码会进入 Error() 和日志，形状不对的不原样放行
+			ae.Code = CodeUnknownError
+		}
 		ae.Message = body.Error.Message
 		ae.Retryable = body.Error.Retryable
 		ae.RequestID = body.Error.RequestID
@@ -607,6 +634,9 @@ func parseAPIError(status int, data []byte) error {
 	}
 	return ae
 }
+
+// codeShape 是 error.code 允许的形状：大写字母、数字、下划线，最多 64 个字符。
+var codeShape = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
 
 var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", "", "\n", "")
 
