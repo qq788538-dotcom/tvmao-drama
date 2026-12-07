@@ -61,6 +61,7 @@ import { ThumbImg } from '../ThumbImg';
 import { pickRefUploadForNode } from '../utils/uploadRefPicker';
 import { renderRejected } from '../utils/rejectedFiles';
 import { inputLimitViolation } from '../utils/inputLimits';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 
 export function GenImageNode({ id }: { id: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === id));
@@ -111,6 +112,8 @@ export function GenImageNode({ id }: { id: string }) {
     queryFn: listRuntimeModels,
     staleTime: 60_000,
   });
+  // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
+  const gate = useUpstreamGate();
 
   // 提示词预设配置（后台「绘图预设设置」维护）。低频变化，5 分钟内画布上所有
   // gen-image 节点共享一份缓存；未配置时后端返回空数组，菜单入口自然不渲染。
@@ -1053,15 +1056,18 @@ export function GenImageNode({ id }: { id: string }) {
             <div className="relative">
               <PillButton
                 active={openPopover === 'model'}
-                onClick={() => setOpenPopover((p) => (p === 'model' ? null : 'model'))}
+                onClick={() => (gate.signInRequired ? gate.openAccount() : setOpenPopover((p) => (p === 'model' ? null : 'model')))}
               >
                 <BarChart3 size={12} className="text-muted-foreground" />
-                <span className="truncate max-w-[120px]">{selectedModel?.name ?? '选择模型'}</span>
+                <span className="truncate max-w-[120px]">{gate.signInRequired ? CLOUD_SIGN_IN_LABEL : (selectedModel?.name ?? '选择模型')}</span>
               </PillButton>
               {openPopover === 'model' && (
                 <Popover onClose={() => setOpenPopover(null)} width={420}>
+                  {gate.stale && gate.notice && imageModels.length > 0 && (
+                    <div className="px-3 py-2 text-[11px] text-amber-500">{gate.notice}</div>
+                  )}
                   {imageModels.length === 0 && (
-                    <div className="px-3 py-2 text-[11px] text-muted-foreground">未配置图片模型</div>
+                    <div className="px-3 py-2 text-[11px] text-muted-foreground">{gate.notice || '未配置图片模型'}</div>
                   )}
                   {imageModels.map((m) => (
                     <PopoverItem
@@ -1266,7 +1272,7 @@ export function GenImageNode({ id }: { id: string }) {
             {/* 禁用原因即显（mouseEnterDelay=0）——原生 title 要悬停 ~1s 且 disabled 上
                 行为不一，用户发现不了原因；disabled 按钮不派发鼠标事件，须包 span 接管 hover */}
             <Tooltip
-              title={isGenerating ? '生成中…' : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : imagesHint}
+              title={isGenerating ? '生成中…' : gate.submitBlocked ? gate.submitHint : !selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : imagesHint}
               mouseEnterDelay={0}
               placement="top"
             >
@@ -1274,7 +1280,7 @@ export function GenImageNode({ id }: { id: string }) {
                 <button
                   onClick={(e) => { e.stopPropagation(); handleGenerate(); }}
                   onMouseDown={(e) => e.stopPropagation()}
-                  disabled={!selectedModelId || !hasPrompt || isGenerating || !imagesOk}
+                  disabled={!selectedModelId || !hasPrompt || isGenerating || !imagesOk || gate.submitBlocked}
                   className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center border-none shrink-0"
                   aria-label="生成"
                 >

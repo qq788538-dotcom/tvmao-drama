@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useCanvasStore, useConnectedInputs } from '../../store';
 import { persistNodeById, flushNodePatch, scheduleNodePatch } from '../../persistence/canvasMutations';
 import { listRuntimeModels, submitCanvasTask } from '@/shared/api';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 
 export function TextGenPanel({ nodeId }: { nodeId: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === nodeId));
@@ -20,6 +21,8 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
     queryFn: listRuntimeModels,
     staleTime: 60_000,
   });
+  // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
+  const gate = useUpstreamGate();
 
   if (!node) return null;
 
@@ -38,7 +41,7 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
   const genPrompt = (node.settings?.genPrompt as string | undefined) ?? '';
   const isGenerating = node.status === 'generating';
   const linkedImageCount = linked.images.length;
-  const canSubmit = !isGenerating && Boolean(selectedModelId) && genPrompt.trim().length > 0;
+  const canSubmit = !isGenerating && !gate.submitBlocked && Boolean(selectedModelId) && genPrompt.trim().length > 0;
 
   const handleGenerate = async () => {
     if (!canSubmit) return;
@@ -105,15 +108,19 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              setModelOpen((v) => !v);
+              if (gate.signInRequired) gate.openAccount();
+              else setModelOpen((v) => !v);
             }}
             className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs text-foreground bg-transparent border-none cursor-pointer hover:bg-accent/60 transition-colors"
           >
-            {selectedModel?.name ?? (modelsQuery.isLoading ? '加载模型…' : '无可用模型')}
+            {gate.signInRequired ? CLOUD_SIGN_IN_LABEL : (selectedModel?.name ?? (modelsQuery.isLoading ? '加载模型…' : '无可用模型'))}
             <ChevronDown size={12} className="text-muted-foreground" />
           </button>
           {modelOpen && (
             <div className="absolute bottom-full left-0 mb-1 min-w-[180px] max-h-56 overflow-y-auto custom-scrollbar bg-popover border border-border rounded-xl shadow-xl py-1 z-40">
+              {gate.stale && gate.notice && textModels.length > 0 && (
+                <div className="px-3 py-1.5 text-[11px] text-amber-500">{gate.notice}</div>
+              )}
               {textModels.map((m) => (
                 <button
                   key={m.modelId}
@@ -132,7 +139,7 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
                 </button>
               ))}
               {textModels.length === 0 && (
-                <div className="px-3 py-1.5 text-xs text-muted-foreground">请在设置中配置文本模型</div>
+                <div className="px-3 py-1.5 text-xs text-muted-foreground">{gate.notice || '请在设置中配置文本模型'}</div>
               )}
             </div>
           )}
@@ -148,7 +155,7 @@ export function TextGenPanel({ nodeId }: { nodeId: string }) {
             type="button"
             onClick={handleGenerate}
             disabled={!canSubmit}
-            title={isGenerating ? '生成中…' : '生成'}
+            title={isGenerating ? '生成中…' : gate.submitBlocked ? gate.submitHint : '生成'}
             className={`w-8 h-8 rounded-full flex items-center justify-center border-none transition-colors ${
               canSubmit
                 ? 'bg-foreground text-background cursor-pointer hover:opacity-85'

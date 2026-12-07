@@ -63,6 +63,7 @@ import {
 import { AdvancedEditDialog } from './advanced-edit/AdvancedEditDialog';
 import { saveAnnotations } from './advanced-edit/save';
 import { mediaCrossOrigin } from '../utils/mediaCrossOrigin';
+import { CLOUD_SIGN_IN_LABEL, useUpstreamGate } from '@/modules/settings/upstreamStatus';
 
 export function GenVideoNode({ id }: { id: string }) {
   const node = useCanvasStore((s) => s.nodes.find((n) => n.id === id));
@@ -106,6 +107,8 @@ export function GenVideoNode({ id }: { id: string }) {
     queryFn: listRuntimeModels,
     staleTime: 60_000,
   });
+  // 云端模式：未登录时模型处显示「登录后使用」，生成按钮本版本不可用（云端生成即将支持）。自填模式下全是 false。
+  const gate = useUpstreamGate();
 
   // 单一 popover 状态。取值为 'model' | 'ratio' | <schema-key> | null。
   // 互斥，打开一个会关掉其它任何一个。
@@ -418,7 +421,7 @@ export function GenVideoNode({ id }: { id: string }) {
   // 就绪态为 null 不弹气泡；按钮的无障碍名固定用 aria-label="生成"（测试也靠它定位）。
   const submitTip = isGenerating
     ? '生成中…'
-    : inputLimitError ?? (!selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : null);
+    : gate.submitBlocked ? gate.submitHint : inputLimitError ?? (!selectedModelId ? '请先选择模型' : !hasPrompt ? '请先输入提示词' : null);
 
   // 用户是否已经在上游连了媒体（图片 / 音频 / 视频，包括能解析成媒体 URL 的
   // PreviewNode 输出）。为 true 时隐藏上传 chip——用户已经在喂参考图了。
@@ -895,15 +898,18 @@ export function GenVideoNode({ id }: { id: string }) {
               <div className="relative">
                 <PillButton
                   active={openPopover === 'model'}
-                  onClick={() => setOpenPopover((p) => (p === 'model' ? null : 'model'))}
+                  onClick={() => (gate.signInRequired ? gate.openAccount() : setOpenPopover((p) => (p === 'model' ? null : 'model')))}
                 >
                   <BarChart3 size={12} className="text-muted-foreground" />
-                  <span className="truncate max-w-[120px]">{selectedModel?.name ?? '选择模型'}</span>
+                  <span className="truncate max-w-[120px]">{gate.signInRequired ? CLOUD_SIGN_IN_LABEL : (selectedModel?.name ?? '选择模型')}</span>
                 </PillButton>
                 {openPopover === 'model' && (
                   <Popover onClose={() => setOpenPopover(null)} width={420}>
+                    {gate.stale && gate.notice && videoModels.length > 0 && (
+                      <div className="px-3 py-2 text-[11px] text-amber-500">{gate.notice}</div>
+                    )}
                     {videoModels.length === 0 && (
-                      <div className="px-3 py-2 text-[11px] text-muted-foreground">未配置视频模型</div>
+                      <div className="px-3 py-2 text-[11px] text-muted-foreground">{gate.notice || '未配置视频模型'}</div>
                     )}
                     {videoModels.map((m) => (
                       <PopoverItem
@@ -1083,7 +1089,7 @@ export function GenVideoNode({ id }: { id: string }) {
                   <button
                     onClick={(e) => { e.stopPropagation(); handleGenerate(); }}
                     onMouseDown={(e) => e.stopPropagation()}
-                    disabled={!selectedModelId || !hasPrompt || isGenerating || Boolean(inputLimitError)}
+                    disabled={!selectedModelId || !hasPrompt || isGenerating || Boolean(inputLimitError) || gate.submitBlocked}
                     className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center border-none shrink-0"
                     aria-label="生成"
                   >

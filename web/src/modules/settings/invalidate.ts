@@ -4,11 +4,13 @@ import type { QueryClient } from '@tanstack/react-query';
 // 否则回到画布最多 60 秒（模型目录）/ 300 秒（各画布配置）还在用旧配置。
 // key 名以画布侧的 useQuery 为准：
 //   runtime-models              节点模型下拉（GenImage/GenVideo/GenAudio/HistoryPanel 等）
+//   upstream-status             上游模式和云端登录状态（节点的「登录后使用」、模型中心的云端模型列表）
 //   canvas-script-styles        剧本生成分镜（ScriptGenerator，含候选模型）
 // 以及设置页内部互相引用的列表：模型的「被引用」标记。
 // 绘图预设、多角度、打光、视频后处理已写死为内置值，设置页不再改它们，但画布运行时仍读取这些 key，失效清单保留。
 export const SETTINGS_DEPENDENT_QUERY_KEYS: readonly (readonly string[])[] = [
   ['runtime-models'],
+  ['upstream-status'],
   ['gen-image-presets'],
   ['multi-angle-config'],
   ['light-control-config'],
