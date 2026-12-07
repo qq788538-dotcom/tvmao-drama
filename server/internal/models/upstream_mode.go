@@ -74,9 +74,11 @@ func DecideMode(f ModeFacts) ModeDecision {
 type ModeState struct {
 	ModeDecision
 	CloudConfigured bool
-	// CloudSignedIn 为 true 时 CloudUserID 才有值。
+	// CloudSignedIn 为 true 时 CloudUserID 和 CloudOrigin 才有值。只在 cloud 模式下查。
 	CloudSignedIn bool
 	CloudUserID   string
+	// CloudOrigin 是签发这个会话的云端地址（规范化后），模型目录和指纹按它分键。
+	CloudOrigin string
 }
 
 // ModeSource 报告当前上游模式。传给 ResolveUpstream 的全局配置如果同时实现了它，ResolveUpstream 就按模式分派；
@@ -125,8 +127,8 @@ func (s modeSource) UpstreamMode() (ModeState, error) {
 	}
 	st := ModeState{ModeDecision: DecideMode(facts), CloudConfigured: facts.CloudConfigured}
 	if st.Mode == ModeCloud {
-		if uid, _, ok := s.cloud.Identity(); ok {
-			st.CloudSignedIn, st.CloudUserID = true, uid
+		if uid, origin, ok := s.cloud.Identity(); ok {
+			st.CloudSignedIn, st.CloudUserID, st.CloudOrigin = true, uid, origin
 		}
 	}
 	return st, nil
